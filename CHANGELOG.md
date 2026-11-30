@@ -4,6 +4,18 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Cores
+
+- sing-box 1.14.6. REALITY servers running Xray-core v26.9.8 or later now connect. They
+  turn away a handshake without the X25519MLKEM768 key share, which sing-box used to
+  remove, and the connection failed with "reality verification failed".
+- Also from sing-box: setting up DNS no longer holds up the tunnel's other packets,
+  VLESS and Trojan without TLS no longer crash, and updating a rule set no longer races
+  with the rules being matched.
+- amneziawg-go v3.1.20261116. An AmneziaWG config with a negative length in its I1–I5
+  tags, or a Jmin above its Jmax, is refused with an error. The negative length used to
+  crash the app on the first handshake.
+
 ## [1.0.2] - 2026-11-25
 
 ### Routing

@@ -34,7 +34,7 @@ import 'package:trefoil/core/profile/wireguard_config.dart';
 ///
 /// The binary is not in the repository — it is 49 MB. Build one per machine:
 ///
-///     cp -r ~/go/pkg/mod/github.com/sagernet/sing-box@v1.14.4 /tmp/sb && chmod -R u+w /tmp/sb
+///     cp -r ~/go/pkg/mod/github.com/sagernet/sing-box@v1.14.6 /tmp/sb && chmod -R u+w /tmp/sb
 ///     cd /tmp/sb && GOFLAGS=-mod=mod go build \
 ///       -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api" \
 ///       -o <repo>/tool/sing-box ./cmd/sing-box
