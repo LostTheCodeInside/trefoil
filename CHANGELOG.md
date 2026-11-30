@@ -4,6 +4,16 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Servers
+
+- Share links can be sent to Trefoil from another app's share menu, or opened by
+  tapping them in a browser or a chat. That covers `vless://`, `vmess://`, `trojan://`,
+  `ss://`, `hysteria2://`, `tuic://`, `anytls://` and the other links the app reads, and
+  the sing-box and Clash import buttons of subscription panels. They open the add
+  sheet filled in, and nothing is added until you tap Add.
+- Several links pasted at once add one server each. They used to become a single
+  server whose name ran on through all the other links.
+
 ### Cores
 
 - sing-box 1.14.6. REALITY servers running Xray-core v26.9.8 or later now connect. They

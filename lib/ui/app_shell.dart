@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../core/app_update.dart';
+import '../core/incoming_import.dart';
 import '../core/tunnel_controller.dart';
 import '../l10n/app_localizations.dart';
 import '../main.dart';
@@ -18,7 +19,11 @@ import 'settings_screen.dart';
 /// a place to go, and giving it a third of the navigation bar said otherwise — so it
 /// moved under Settings, which took the slot instead.
 class AppShell extends StatefulWidget {
-  const AppShell({super.key});
+  const AppShell({super.key, this.incoming});
+
+  /// Where links shared to the app arrive. [IncomingImports.instance] unless a test
+  /// hands in its own.
+  final IncomingImports? incoming;
 
   @override
   State<AppShell> createState() => _AppShellState();
@@ -55,13 +60,28 @@ class _AppShellState extends State<AppShell> {
     // locale change rebuilds it) would otherwise go unbadged until the next change.
     _updateReady = AppUpdater.instance.stage == UpdateStage.available;
     AppUpdater.instance.addListener(_onUpdater);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _offerUpdate());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _offerUpdate();
+      // After the first frame: the sheet needs this shell laid out under it.
+      if (mounted) _incoming.listen(_onIncoming);
+    });
   }
+
+  late final IncomingImports _incoming = widget.incoming ?? IncomingImports.instance;
 
   @override
   void dispose() {
     AppUpdater.instance.removeListener(_onUpdater);
+    _incoming.stopListening(_onIncoming);
     super.dispose();
+  }
+
+  /// A link shared to the app, or tapped elsewhere: shown on the Servers tab in the add
+  /// sheet, filled in, for the user to add or put away.
+  void _onIncoming(IncomingImport incoming) {
+    if (!mounted) return;
+    setState(() => _index = 1);
+    showAddServerSheet(context, incoming: incoming);
   }
 
   void _onUpdater() {

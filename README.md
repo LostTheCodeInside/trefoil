@@ -25,9 +25,9 @@ signing key match.
 ## Features
 
 - **Servers.** Subscriptions (link list, base64 or Clash/Meta YAML), share links, QR
-  codes, and WireGuard or AmneziaWG `.conf` files. Protocols: `vless` (incl. REALITY),
-  `vmess`, `trojan`, `ss`, `hysteria`, `hysteria2`, `tuic`, `anytls`, `socks` and
-  `wireguard`.
+  codes, and WireGuard or AmneziaWG `.conf` files. Links can also be shared to the app
+  or tapped in a browser or chat. Protocols: `vless` (incl. REALITY), `vmess`,
+  `trojan`, `ss`, `hysteria`, `hysteria2`, `tuic`, `anytls`, `socks` and `wireguard`.
 - **Switching without reconnecting.** Latency tests and server changes happen on the
   live tunnel.
 - **Routing.** Per-app control, ad-blocking and direct-routing presets, and your own

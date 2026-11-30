@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../core/incoming_import.dart';
 import '../core/profile/amnezia_obfuscation.dart';
 import '../core/profile/outbound.dart';
 import '../core/profile/server_usage.dart';
@@ -466,14 +467,7 @@ class _ServersScreenState extends State<ServersScreen> {
     ),
   );
 
-  static void _showAddSheet(BuildContext context) {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (_) => const _AddSheet(),
-    );
-  }
+  static void _showAddSheet(BuildContext context) => showAddServerSheet(context);
 
   static void _showSubscriptions(BuildContext context) {
     showModalBottomSheet<void>(
@@ -993,18 +987,51 @@ class _EmptyState extends StatelessWidget {
   }
 }
 
+/// The sheet for adding servers: a share link, a subscription or a sing-box outbound.
+///
+/// [incoming], something shared to the app or a link tapped elsewhere, is filled in
+/// on its tab and waits there for the user to add it.
+Future<void> showAddServerSheet(BuildContext context, {IncomingImport? incoming}) =>
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => _AddSheet(incoming: incoming),
+    );
+
 class _AddSheet extends StatefulWidget {
-  const _AddSheet();
+  const _AddSheet({this.incoming});
+
+  final IncomingImport? incoming;
 
   @override
   State<_AddSheet> createState() => _AddSheetState();
 }
 
 class _AddSheetState extends State<_AddSheet> with SingleTickerProviderStateMixin {
-  late final TabController _tabs = TabController(length: 3, vsync: this);
-  final _linkController = TextEditingController();
-  final _urlController = TextEditingController();
-  final _nameController = TextEditingController();
+  late final TabController _tabs = TabController(
+    length: 3,
+    vsync: this,
+    initialIndex: widget.incoming is IncomingSubscription ? 1 : 0,
+  );
+  late final _linkController = TextEditingController(
+    text: switch (widget.incoming) {
+      IncomingLinks(:final text) => text,
+      _ => null,
+    },
+  );
+  late final _urlController = TextEditingController(
+    text: switch (widget.incoming) {
+      IncomingSubscription(:final url) => url,
+      _ => null,
+    },
+  );
+  late final _nameController = TextEditingController(
+    text: switch (widget.incoming) {
+      IncomingSubscription(:final name) => name,
+      _ => null,
+    },
+  );
   final _jsonController = TextEditingController();
   final _jsonNameController = TextEditingController();
   bool _busy = false;

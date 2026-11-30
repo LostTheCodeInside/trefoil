@@ -922,16 +922,27 @@ class TunnelController extends ChangeNotifier {
     // silently restarting it would drop their connections without warning.
   }
 
-  /// Accepts a share link, or a pasted WireGuard `.conf`.
+  /// Accepts a share link, several of them one per line, or a pasted WireGuard
+  /// `.conf`.
   ///
   /// The file is not a link and never will be — it is what every WireGuard provider
   /// hands out, so the paste box takes it rather than making the user convert it.
+  /// Several links are what a provider sends in one chat message; the lines that are
+  /// not links are left out, as they are in a subscription.
   ///
   /// True when a server was added. Like the other ways in below, a failure is reported
   /// through [lastActionError]; the result is for a form deciding whether to close.
   Future<bool> addFromLink(String link) async {
-    final parsed = ShareLink.parse(link) ?? WireGuardConfig.parse(link);
-    if (parsed == null) {
+    final lines = [
+      for (final line in const LineSplitter().convert(link))
+        if (line.trim().isNotEmpty) line,
+    ];
+    // Line by line unless it is one thing: read whole, several links made one server
+    // whose name, after the #, ran on through all the others.
+    final parsed = lines.length <= 1 || WireGuardConfig.looksLikeConf(link)
+        ? [?(ShareLink.parse(link) ?? WireGuardConfig.parse(link))]
+        : [for (final line in lines) ?ShareLink.parse(line)];
+    if (parsed.isEmpty) {
       _fail(
         ActionError(
           WireGuardConfig.looksLikeConf(link)
@@ -943,7 +954,7 @@ class TunnelController extends ChangeNotifier {
       );
       return false;
     }
-    await _addServers([parsed], selectFirst: _data.servers.isEmpty);
+    await _addServers(parsed, selectFirst: _data.servers.isEmpty);
     return true;
   }
 
