@@ -2,29 +2,20 @@
 
 All notable changes to this project are documented here.
 
-## [Unreleased]
+## [1.0.3] - 2026-11-30
 
 ### Servers
 
-- Share links can be sent to Trefoil from another app's share menu, or opened by
-  tapping them in a browser or a chat. That covers `vless://`, `vmess://`, `trojan://`,
-  `ss://`, `hysteria2://`, `tuic://`, `anytls://` and the other links the app reads, and
-  the sing-box and Clash import buttons of subscription panels. They open the add
-  sheet filled in, and nothing is added until you tap Add.
-- Several links pasted at once add one server each. They used to become a single
-  server whose name ran on through all the other links.
+- Add servers from other apps: share a link to Trefoil, tap a server link, or use a
+  provider's "Import to sing-box/Clash" button. The add screen opens filled in, and
+  nothing is added until you tap Add.
+- Pasting several links at once adds each one as its own server.
 
-### Cores
+### Connection
 
-- sing-box 1.14.6. REALITY servers running Xray-core v26.9.8 or later now connect. They
-  turn away a handshake without the X25519MLKEM768 key share, which sing-box used to
-  remove, and the connection failed with "reality verification failed".
-- Also from sing-box: setting up DNS no longer holds up the tunnel's other packets,
-  VLESS and Trojan without TLS no longer crash, and updating a rule set no longer races
-  with the rules being matched.
-- amneziawg-go v3.1.20261116. An AmneziaWG config with a negative length in its I1–I5
-  tags, or a Jmin above its Jmax, is refused with an error. The negative length used to
-  crash the app on the first handshake.
+- Recently updated REALITY servers connect again.
+- Fewer stalls and crashes, and a wrong AmneziaWG config no longer closes the app.
+- sing-box 1.14.6 and the latest AmneziaWG.
 
 ## [1.0.2] - 2026-11-25
 
