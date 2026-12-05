@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## [Unreleased]
+
+### Connection
+
+- Updated a bundled security library to its latest fixes.
+
 ## [1.0.3] - 2026-11-30
 
 ### Servers
