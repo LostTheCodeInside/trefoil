@@ -6,7 +6,7 @@ All notable changes to this project are documented here.
 
 ### Connection
 
-- Updated a bundled security library to its latest fixes.
+- Updated two bundled libraries to fix published security issues.
 - Uses less battery and memory: AmneziaWG copies less, and the app does less work
   while the screen is off or the app is in the background.
 
