@@ -97,6 +97,12 @@ class PlatformInterfaceImpl(private val service: TrefoilVpnService) : PlatformIn
 
     private var packageChangesRegistered = false
 
+    /** Set once the service is destroyed: a receiver registered after that would leak. */
+    private var receiversClosed = false
+
+    /** Guards the two fields above. Not the TUN lock, which an open can hold a while. */
+    private val receiverLock = Any()
+
     // ---- TUN -------------------------------------------------------------
 
     /**
@@ -106,7 +112,11 @@ class PlatformInterfaceImpl(private val service: TrefoilVpnService) : PlatformIn
      * Which is most reconnects, and the only way to make one without a gap: Android
      * takes the old device down before it has moved the phone's routes to a new one, and
      * for that moment every app is on the bare network.
+     *
+     * Synchronized with [closeTun], so the descriptor handed back cannot be closed
+     * between being picked and being returned.
      */
+    @Synchronized
     override fun openTun(options: TunOptions): Int {
         val plan = planFor(options)
         // A reload opens a second device without anyone having closed the first.
@@ -241,6 +251,7 @@ class PlatformInterfaceImpl(private val service: TrefoilVpnService) : PlatformIn
      * Traffic sent meanwhile waits or is lost. Closing it instead handed every app on
      * the phone back to the bare network for the seconds in between.
      */
+    @Synchronized
     fun holdTun() {
         val held = tunDescriptor ?: return
         releaseHeldTun()
@@ -249,11 +260,15 @@ class PlatformInterfaceImpl(private val service: TrefoilVpnService) : PlatformIn
     }
 
     /** For after a start that opened no device of its own, when none is left to wait for. */
+    @Synchronized
     fun releaseHeldTun() {
         runCatching { heldDescriptor?.close() }
         heldDescriptor = null
     }
 
+    // Synchronized with the two above: a teardown that ran late can close the device
+    // at the same moment as the fallback in TrefoilVpnService.onDestroy.
+    @Synchronized
     fun closeTun() {
         releaseHeldTun()
         runCatching { tunDescriptor?.close() }
@@ -318,8 +333,8 @@ class PlatformInterfaceImpl(private val service: TrefoilVpnService) : PlatformIn
     // ---- default network monitoring --------------------------------------
 
     /** Starts watching for installs and removals, so [packagesByUid] cannot go stale. */
-    private fun watchPackageChanges() {
-        if (packageChangesRegistered) return
+    private fun watchPackageChanges(): Unit = synchronized(receiverLock) {
+        if (receiversClosed || packageChangesRegistered) return
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_PACKAGE_ADDED)
             addAction(Intent.ACTION_PACKAGE_REMOVED)
@@ -338,11 +353,21 @@ class PlatformInterfaceImpl(private val service: TrefoilVpnService) : PlatformIn
         }.isSuccess
     }
 
-    private fun stopWatchingPackageChanges() {
+    private fun stopWatchingPackageChanges(): Unit = synchronized(receiverLock) {
         if (!packageChangesRegistered) return
         packageChangesRegistered = false
         runCatching { context.unregisterReceiver(packageChanges) }
         packagesByUid.clear()
+    }
+
+    /**
+     * For the service's onDestroy, which hands the rest of the teardown to another
+     * thread: receivers still registered on the service once onDestroy returns are
+     * reported as leaked.
+     */
+    fun closeReceivers() {
+        synchronized(receiverLock) { receiversClosed = true }
+        stopWatchingPackageChanges()
     }
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
@@ -367,6 +392,8 @@ class PlatformInterfaceImpl(private val service: TrefoilVpnService) : PlatformIn
             override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) = publish()
         }
         networkCallback = callback
+        // A new monitor knows nothing yet: the first report always goes through.
+        lastSent = null
         connectivity.registerNetworkCallback(request, callback)
         // The callbacks are asynchronous; publish once up front so the core is not
         // left without a default interface for the first connections it makes.
@@ -382,29 +409,52 @@ class PlatformInterfaceImpl(private val service: TrefoilVpnService) : PlatformIn
      */
     private var lastInterface: Pair<String, Int>? = null
 
+    /** One report to the core, kept to tell a real change from a repeat. */
+    private data class DefaultInterface(
+        val network: Network?,
+        val name: String,
+        val index: Int,
+        val expensive: Boolean,
+        val constrained: Boolean,
+        val addresses: List<String>,
+    )
+
+    /**
+     * The last report the core was given.
+     *
+     * Each report makes the core list every interface again, while most callbacks
+     * (signal strength, for one) change nothing it is told. The network and the
+     * addresses are part of the report so that joining another Wi-Fi on the same
+     * wlan0, or getting a new address, still reaches it.
+     */
+    @Volatile
+    private var lastSent: DefaultInterface? = null
+
     /** Recomputes and reports the current underlying interface. */
     private fun publishDefaultInterface(listener: InterfaceUpdateListener) {
-        val network = probe.bestNonVpnNetwork()
-        if (network == null) {
-            noteInterface("", -1)
-            listener.updateDefaultInterface("", -1, false, false)
-            return
-        }
-        val name = probe.interfaceNameOf(network)
+        val none = DefaultInterface(null, "", -1, false, false, emptyList())
+        val network = probe.bestNonVpnNetwork() ?: return send(listener, none)
+        val links = runCatching { connectivity.getLinkProperties(network) }.getOrNull()
+        val name = links?.interfaceName
         val index = name?.let { NetworkProbe.interfaceIndex(it) } ?: -1
         if (name == null || index < 0) {
             // An interface we cannot resolve an index for would never match sing-box's
             // list, so report "no default" instead of a value that silently breaks dialing.
-            noteInterface("", -1)
-            listener.updateDefaultInterface("", -1, false, false)
-            return
+            return send(listener, none)
         }
         val caps = probe.capabilitiesOf(network)
         val expensive = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
         val constrained = Build.VERSION.SDK_INT >= 36 &&
             caps?.hasCapability(NET_CAPABILITY_NOT_BANDWIDTH_CONSTRAINED) == false
-        noteInterface(name, index)
-        listener.updateDefaultInterface(name, index, expensive, constrained)
+        val addresses = links.linkAddresses.map { it.toString() }.sorted()
+        send(listener, DefaultInterface(network, name, index, expensive, constrained, addresses))
+    }
+
+    private fun send(listener: InterfaceUpdateListener, next: DefaultInterface) {
+        noteInterface(next.name, next.index)
+        if (next == lastSent) return
+        lastSent = next
+        listener.updateDefaultInterface(next.name, next.index, next.expensive, next.constrained)
     }
 
     /**
@@ -426,6 +476,7 @@ class PlatformInterfaceImpl(private val service: TrefoilVpnService) : PlatformIn
         networkCallback = null
         updateListener = null
         lastInterface = null
+        lastSent = null
         // Paired with the registration in startDefaultInterfaceMonitor: a receiver
         // left behind after the tunnel stops is a leak the system will complain about.
         stopWatchingPackageChanges()

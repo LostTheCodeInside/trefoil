@@ -21,8 +21,8 @@ import io.nekohasekai.libbox.StringIterator
  * use. Going through the documented channel rather than touching the service object
  * means the core can later move to its own process without the UI noticing.
  *
- * Callbacks arrive on a Go thread; [onStatus] and [onLogs] are responsible for
- * getting themselves onto the main thread before touching Flutter.
+ * Callbacks run through [deliver]: on the core's own Go thread unless the caller
+ * passes something else, such as the main thread's Handler.
  */
 class CoreClient(
     private val context: Context,
@@ -31,10 +31,25 @@ class CoreClient(
     private val onGroups: (List<Map<String, Any?>>) -> Unit,
     private val onClashMode: (String) -> Unit,
     private val onConnectedChange: (Boolean) -> Unit,
-) : CommandClientHandler {
+    /**
+     * Whether to subscribe to logs and the quick mode as well. Only the screen shows
+     * them; a client that never reads them would only make the core send them.
+     */
+    private val uiStreams: Boolean = true,
+    /**
+     * Where the callbacks run. Whether their connection is still the current one is
+     * checked there, right before each runs, so a report that was already on its way
+     * when [stop] was called cannot land after the "disconnected" that follows it.
+     */
+    private val deliver: (Runnable) -> Unit = { it.run() },
+) {
 
     @Volatile
     private var client: CommandClient? = null
+
+    /** Receives the callbacks of [client], and only of it. */
+    @Volatile
+    private var session: Session? = null
     private val lane = CoreCalls.Lane()
 
     /**
@@ -53,14 +68,18 @@ class CoreClient(
             // Nanoseconds — this is a Go time.Duration.
             statusInterval = intervalSeconds.coerceAtLeast(1) * 1_000_000_000L
             addCommand(Libbox.CommandStatus)
-            addCommand(Libbox.CommandLog)
             // Outbound groups carry the latency measurements and the current
             // selection, which is what lets the UI show and change them live.
             addCommand(Libbox.CommandGroup)
-            // Carries the quick mode (Rule/Global/Direct) and its changes.
-            addCommand(Libbox.CommandClashMode)
+            if (uiStreams) {
+                addCommand(Libbox.CommandLog)
+                // Carries the quick mode (Rule/Global/Direct) and its changes.
+                addCommand(Libbox.CommandClashMode)
+            }
         }
-        val c = CommandClient(this, options)
+        val s = Session()
+        val c = CommandClient(s, options)
+        session = s
         client = c
         // connect() fails whenever the tunnel is down, which is an ordinary state
         // rather than an error: the UI simply shows nothing until the core is up.
@@ -70,62 +89,18 @@ class CoreClient(
     private fun close() {
         val c = client ?: return
         client = null
+        session?.live = false
+        session = null
         runCatching { c.disconnect() }
+        // Said here, once, rather than left to the closed client: each of its streams
+        // reports its own end a moment later, which can land after the next client's
+        // first reports and wipe them.
+        deliver(Runnable { onConnectedChange(false) })
     }
 
     private fun connectedClient(): CommandClient = client ?: error("The tunnel is not running")
 
-    // ---- CommandClientHandler --------------------------------------------
-
-    override fun connected() = onConnectedChange(true)
-
-    override fun disconnected(message: String?) = onConnectedChange(false)
-
-    override fun writeStatus(message: StatusMessage) = onStatus(message)
-
-    override fun writeLogs(messages: LogIterator) {
-        val batch = mutableListOf<Pair<Int, String>>()
-        while (messages.hasNext()) {
-            val entry = messages.next()
-            batch.add(entry.level to entry.message)
-        }
-        if (batch.isNotEmpty()) onLogs(batch)
-    }
-
-    override fun clearLogs() = onLogs(emptyList())
-
-    override fun writeGroups(groups: OutboundGroupIterator?) {
-        val out = mutableListOf<Map<String, Any?>>()
-        while (groups != null && groups.hasNext()) {
-            val group = groups.next()
-            val items = mutableListOf<Map<String, Any?>>()
-            val iterator = group.items
-            while (iterator.hasNext()) {
-                val item = iterator.next()
-                items.add(
-                    mapOf(
-                        "tag" to item.tag,
-                        "type" to item.type,
-                        // 0 means "never measured"; anything else is milliseconds.
-                        "delay" to item.getURLTestDelay(),
-                        "testedAt" to item.getURLTestTime(),
-                    ),
-                )
-            }
-            out.add(
-                mapOf(
-                    "tag" to group.tag,
-                    "type" to group.type,
-                    "selected" to group.selected,
-                    "selectable" to group.selectable,
-                    "items" to items,
-                ),
-            )
-        }
-        onGroups(out)
-    }
-
-    /** Measures every member of a group. Results arrive through [writeGroups]. */
+    /** Measures every member of a group. Results arrive through [Session.writeGroups]. */
     suspend fun urlTest(groupTag: String) = CoreCalls.call { connectedClient().urlTest(groupTag) }
 
     /** Switches the active server without restarting the tunnel. */
@@ -140,17 +115,79 @@ class CoreClient(
      */
     suspend fun setClashMode(mode: String) = CoreCalls.call { connectedClient().setClashMode(mode) }
 
-    // Not subscribed to; required by the interface.
-    override fun initializeClashMode(modes: StringIterator?, currentMode: String?) {
-        onClashMode(currentMode.orEmpty())
-    }
+    /**
+     * The callbacks of one connection. Once that connection is closed they are
+     * dropped, so a client that has been replaced cannot speak over its successor.
+     */
+    private inner class Session : CommandClientHandler {
 
-    /** Groups arrive through writeGroups; this per-item stream is not used. */
-    override fun writeOutbounds(message: OutboundGroupItemIterator?) = Unit
+        @Volatile
+        var live = true
 
-    override fun updateClashMode(newMode: String?) {
-        onClashMode(newMode.orEmpty())
+        /** Runs [block] through [deliver], unless this connection has been closed by then. */
+        private fun send(block: () -> Unit) {
+            if (live) deliver(Runnable { if (live) block() })
+        }
+
+        override fun connected() = send { onConnectedChange(true) }
+
+        override fun disconnected(message: String?) = send { onConnectedChange(false) }
+
+        override fun writeStatus(message: StatusMessage) = send { onStatus(message) }
+
+        override fun writeLogs(messages: LogIterator) {
+            if (!live) return
+            val batch = mutableListOf<Pair<Int, String>>()
+            while (messages.hasNext()) {
+                val entry = messages.next()
+                batch.add(entry.level to entry.message)
+            }
+            if (batch.isNotEmpty()) send { onLogs(batch) }
+        }
+
+        override fun clearLogs() = send { onLogs(emptyList()) }
+
+        override fun writeGroups(groups: OutboundGroupIterator?) {
+            if (!live) return
+            val out = mutableListOf<Map<String, Any?>>()
+            while (groups != null && groups.hasNext()) {
+                val group = groups.next()
+                val items = mutableListOf<Map<String, Any?>>()
+                val iterator = group.items
+                while (iterator.hasNext()) {
+                    val item = iterator.next()
+                    items.add(
+                        mapOf(
+                            "tag" to item.tag,
+                            "type" to item.type,
+                            // 0 means "never measured"; anything else is milliseconds.
+                            "delay" to item.getURLTestDelay(),
+                            "testedAt" to item.getURLTestTime(),
+                        ),
+                    )
+                }
+                out.add(
+                    mapOf(
+                        "tag" to group.tag,
+                        "type" to group.type,
+                        "selected" to group.selected,
+                        "selectable" to group.selectable,
+                        "items" to items,
+                    ),
+                )
+            }
+            send { onGroups(out) }
+        }
+
+        override fun initializeClashMode(modes: StringIterator?, currentMode: String?) =
+            send { onClashMode(currentMode.orEmpty()) }
+
+        override fun updateClashMode(newMode: String?) = send { onClashMode(newMode.orEmpty()) }
+
+        /** Groups arrive through writeGroups; this per-item stream is not used. */
+        override fun writeOutbounds(message: OutboundGroupItemIterator?) = Unit
+
+        override fun setDefaultLogLevel(level: Int) = Unit
+        override fun writeConnectionEvents(events: ConnectionEvents?) = Unit
     }
-    override fun setDefaultLogLevel(level: Int) = Unit
-    override fun writeConnectionEvents(events: ConnectionEvents?) = Unit
 }

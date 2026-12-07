@@ -5,8 +5,8 @@ import 'dart:typed_data';
 
 /// Measures the path the tunnel is actually taking.
 ///
-/// Deliberately not a measurement of one outbound in isolation — the core cannot do
-/// that anyway, its only test takes a whole group — but of what this device gets
+/// Deliberately not a measurement of one outbound in isolation — that is the core's
+/// latency test — but of what this device gets
 /// right now, through whichever server is carrying traffic. That is the question
 /// someone is asking when they have just switched servers and want to know whether
 /// it was worth it.
@@ -50,7 +50,8 @@ class SpeedTest {
   /// How many round trips the latency figure is taken from.
   final int samples;
 
-  /// An empty 204, the same one the core's own latency test fetches.
+  /// An empty 204, the same one the core's own latency test fetches. Whatever
+  /// stands in for it has to answer 204 as well: [latency] counts nothing else.
   static const defaultLatencyUrl = 'https://www.gstatic.com/generate_204';
 
   /// Cloudflare's speed endpoints: no key, no account, and they exist for this.
@@ -85,6 +86,9 @@ class SpeedTest {
           final request = await client.getUrl(Uri.parse(latencyUrl)).timeout(patience);
           final response = await request.close().timeout(patience);
           await response.drain<void>().timeout(patience);
+          // A captive portal, a block page or a proxy's error answers too, often
+          // faster than the server would; its round trip measures something else.
+          if (response.statusCode != HttpStatus.noContent) continue;
         } on TimeoutException {
           // Silence, and the next sample would be the same silence for as long again.
           break;

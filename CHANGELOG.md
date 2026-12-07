@@ -7,6 +7,20 @@ All notable changes to this project are documented here.
 ### Connection
 
 - Updated a bundled security library to its latest fixes.
+- Uses less battery and memory: AmneziaWG copies less, and the app does less work
+  while the screen is off or the app is in the background.
+
+### Servers
+
+- A latency test always finishes, and servers that never answer show "timeout".
+- Latency tests also work when Trefoil itself is set to bypass the tunnel.
+- Server addresses and links read correctly in Arabic and Persian.
+- Removed the test URL and test interval settings. Neither did anything any more.
+
+### WARP
+
+- Turning WARP off keeps the account and WARP+ key. A new "Delete WARP account"
+  option removes them.
 
 ## [1.0.3] - 2026-11-30
 

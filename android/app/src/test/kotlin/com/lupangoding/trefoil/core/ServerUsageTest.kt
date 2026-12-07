@@ -119,6 +119,28 @@ class ServerUsageTest {
     }
 
     @Test
+    fun `a flush before the server is named keeps the traffic for it`() {
+        // The screen going off, say, between the start and the core naming its server.
+        ServerUsage.observe(context, uplinkTotal = 40, downlinkTotal = 60)
+        ServerUsage.flush(context)
+        ServerUsage.setActive(context, "tokyo")
+        ServerUsage.flush(context)
+
+        assertEquals(100L, totalFor("tokyo"))
+    }
+
+    @Test
+    fun `a session that never named its server does not pass its traffic on`() {
+        ServerUsage.observe(context, uplinkTotal = 900, downlinkTotal = 900)
+        ServerUsage.reset(context)
+        ServerUsage.observe(context, uplinkTotal = 5, downlinkTotal = 5)
+        ServerUsage.setActive(context, "osaka")
+        ServerUsage.flush(context)
+
+        assertEquals(10L, totalFor("osaka"))
+    }
+
+    @Test
     fun `the next session does not begin under the last one's name`() {
         ServerUsage.setActive(context, "tokyo")
         ServerUsage.observe(context, uplinkTotal = 100, downlinkTotal = 100)

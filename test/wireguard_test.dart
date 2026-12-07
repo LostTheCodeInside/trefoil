@@ -181,13 +181,11 @@ Endpoint = [2606:4700::1111]:51820
       expect(outboundTags, isNot(contains('WG')));
     });
 
-    test('both kinds sit in the selector and the latency test together', () {
+    test('both kinds sit in the selector together', () {
       final c = build(servers: [wg, trojan]);
       final outbounds = (c['outbounds'] as List).cast<Map<String, Object?>>();
       final selector = outbounds.firstWhere((e) => e['type'] == 'selector');
-      final urltest = outbounds.firstWhere((e) => e['type'] == 'urltest');
-      expect(selector['outbounds'], ['auto', 'WG', 'Trojan']);
-      expect(urltest['outbounds'], ['WG', 'Trojan']);
+      expect(selector['outbounds'], ['WG', 'Trojan']);
     });
 
     test('a WireGuard server alone still produces a usable config', () {
@@ -507,8 +505,8 @@ Endpoint = 203.0.113.53:51820
         final config = ConfigBuilder(routing: const RoutingSettings())
             .buildMap(selected, servers: servers);
         final outbounds = (config['outbounds'] as List).cast<Map<String, Object?>>();
-        final urltest = outbounds.firstWhere((e) => e['type'] == 'urltest', orElse: () => const {});
-        return (urltest['outbounds'] as List?) ?? const [];
+        final selector = outbounds.firstWhere((e) => e['type'] == 'selector');
+        return (selector['outbounds'] as List?) ?? const [];
       }
 
       test('every kind is present whichever one is selected', () {

@@ -193,13 +193,12 @@ func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
 	}
 	count := 0
 	for {
-		view := packet.ToView()
-		packet.DecRef()
-		n, err := view.Read(buf[count][offset:])
-		if err != nil {
-			// Whatever was read already is still good; the next call can raise this.
-			return count, nil
+		dst := buf[count][offset:]
+		n := 0
+		for _, s := range packet.AsSlices() {
+			n += copy(dst[n:], s)
 		}
+		packet.DecRef()
 		sizes[count] = n
 		count++
 		if count == len(buf) {

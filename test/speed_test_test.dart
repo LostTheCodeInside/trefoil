@@ -60,6 +60,24 @@ void main() {
       expect(served, 3, reason: 'the lowest of three, so three have to be taken');
     });
 
+    // A captive portal or a block page answers quickly and with a page, not a 204.
+    test('does not count an answer other than the 204', () async {
+      var served = 0;
+      serve((request) async {
+        served++;
+        if (served == 2) {
+          request.response.statusCode = 204;
+        } else {
+          request.response.write('<html>sign in</html>');
+        }
+        await request.response.close();
+      });
+
+      expect(await testing(samples: 1).latency(), isNull);
+      expect(await testing(samples: 3).latency(), isNotNull,
+          reason: 'one right answer among wrong ones is still a reading');
+    });
+
     test('is null rather than zero when nothing answers', () async {
       await server.close(force: true);
       expect(await testing(samples: 1).latency(), isNull);

@@ -349,6 +349,7 @@ class RoutingSettings {
     this.rules = const [],
     this.enabledPresets = const {},
     this.warp,
+    this.warpOn = true,
     this.warpThroughProxy = true,
     this.warpForAll = false,
     this.warpEndpoint = '',
@@ -360,8 +361,12 @@ class RoutingSettings {
   final List<RoutingRule> rules;
   final Set<String> enabledPresets;
 
-  /// The registered WARP account, or null when the feature is off.
+  /// The registered WARP account, or null when none has been registered. Kept while
+  /// WARP is turned off, so turning it back on keeps a WARP+ key; see [hasWarp].
   final WarpAccount? warp;
+
+  /// Whether WARP is turned on. Meaningless without [warp].
+  final bool warpOn;
 
   /// Whether WARP dials through the proxy (a second hop, which is the point when a
   /// site blocks the proxy's exit IP) or straight out (an exit of its own).
@@ -394,7 +399,9 @@ class RoutingSettings {
   /// Base address for [RuleSetSource.custom].
   final String ruleSetBase;
 
-  bool get hasWarp => warp != null;
+  /// Whether WARP is in use: registered and turned on. What the config builder and
+  /// the rules must ask, rather than whether an account exists.
+  bool get hasWarp => warp != null && warpOn;
 
   /// Whether the generated config should route everything through WARP.
   ///
@@ -418,6 +425,7 @@ class RoutingSettings {
     List<RoutingRule>? rules,
     Set<String>? enabledPresets,
     WarpAccount? warp,
+    bool? warpOn,
     bool? warpThroughProxy,
     bool? warpForAll,
     String? warpEndpoint,
@@ -429,6 +437,7 @@ class RoutingSettings {
     rules: rules ?? this.rules,
     enabledPresets: enabledPresets ?? this.enabledPresets,
     warp: clearWarp ? null : (warp ?? this.warp),
+    warpOn: warpOn ?? this.warpOn,
     warpThroughProxy: warpThroughProxy ?? this.warpThroughProxy,
     warpForAll: warpForAll ?? this.warpForAll,
     warpEndpoint: warpEndpoint ?? this.warpEndpoint,
@@ -441,6 +450,7 @@ class RoutingSettings {
     'rules': rules.map((e) => e.toJson()).toList(),
     'enabledPresets': enabledPresets.toList(),
     'warp': warp?.toJson(),
+    'warpOn': warpOn,
     'warpThroughProxy': warpThroughProxy,
     'warpForAll': warpForAll,
     'warpEndpoint': warpEndpoint,
@@ -457,6 +467,9 @@ class RoutingSettings {
     warp: map['warp'] == null
         ? null
         : WarpAccount.fromJson((map['warp'] as Map).cast<String, Object?>()),
+    // Absent in profiles written before WARP could be off with an account kept, where
+    // having one meant it was on.
+    warpOn: map['warpOn'] as bool? ?? true,
     warpThroughProxy: map['warpThroughProxy'] as bool? ?? true,
     // Absent in profiles written before this existed, which must read back as off.
     warpForAll: map['warpForAll'] as bool? ?? false,

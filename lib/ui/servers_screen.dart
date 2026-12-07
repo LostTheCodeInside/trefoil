@@ -43,8 +43,8 @@ class _ServersScreenState extends State<ServersScreen> {
   @override
   void initState() {
     super.initState();
-    // The service writes these at most every thirty seconds, so they are re-read
-    // when the list is opened rather than polled while it is not.
+    // The service writes these every few minutes and when the tunnel stops, so
+    // they are re-read when the list is opened rather than polled while it is not.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) TunnelScope.read(context).refreshServerUsage();
     });
@@ -103,10 +103,9 @@ class _ServersScreenState extends State<ServersScreen> {
   @override
   Widget build(BuildContext context) {
     final controller = TunnelScope.of(context);
-    // Latency results and the live selection are republished once a second while
-    // connected, on their own notifier. Listening to it here keeps that traffic out
-    // of the rest of the app, and holding still while another tab is showing keeps it
-    // out of this one.
+    // Latency results and the live selection arrive whenever they change, on their
+    // own notifier. Listening to it here keeps that traffic out of the rest of the
+    // app, and holding still while another tab is showing keeps it out of this one.
     return VisibleListenableBuilder(
       listenable: controller.groupsChanged,
       builder: (context) => _body(context, controller),
@@ -143,11 +142,10 @@ class _ServersScreenState extends State<ServersScreen> {
       appBar: AppBar(
         title: Text(l10n.serversTitle),
         actions: [
-          // Two questions, and the core can only answer one of them. Its measurement
-          // takes a whole group and nothing smaller, so "the one I am on" is measured
-          // through the tunnel from here instead — which is also the only way to get a
-          // reading for a server running on another core, since one of those is only
-          // ever in the config while it is the one in use.
+          // Two questions. "The one I am on" is measured through the tunnel from here
+          // -- the whole path, which works the same for a server running on another
+          // core -- unless this app is left out of the tunnel, when the core measures
+          // it instead.
           PopupMenuButton<_TestAction>(
             icon: controller.isTesting
                 ? const SizedBox(
@@ -162,7 +160,8 @@ class _ServersScreenState extends State<ServersScreen> {
                 ? l10n.testLatency
                 : l10n.testLatencyNeedsConnection,
             // Enabled whatever the tunnel is doing: one of the three works without it,
-            // and a button that cannot be opened cannot say which.
+            // and a button that cannot be opened cannot say which. Disabled while a
+            // test runs, which can take minutes for a long list.
             enabled: !controller.isTesting && !controller.isProbing,
             onSelected: (action) => switch (action) {
               _TestAction.inUse => controller.testActiveLatency(),
@@ -193,6 +192,7 @@ class _ServersScreenState extends State<ServersScreen> {
               // its own item rather than a silent fallback for the one above.
               PopupMenuItem(
                 value: _TestAction.reachability,
+                enabled: controller.canProbeReachability,
                 child: ListTile(
                   contentPadding: EdgeInsets.zero,
                   leading: const Icon(Icons.network_ping),
@@ -690,6 +690,9 @@ class _ServerTile extends StatelessWidget {
           children: [
             Text(
               '${server.displayType.toUpperCase()} · ${server.server}:${server.serverPort}',
+              // An address reads left to right in every language. Laid out right to
+              // left, the port moved to the front and the ellipsis cut the host.
+              textDirection: TextDirection.ltr,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               semanticsLabel:
@@ -1118,6 +1121,7 @@ class _AddSheetState extends State<_AddSheet> with SingleTickerProviderStateMixi
                         controller: _linkController,
                         maxLines: 4,
                         autocorrect: false,
+                        textDirection: TextDirection.ltr,
                         onChanged: (_) => _clearError(0),
                         decoration: InputDecoration(
                           labelText: l10n.fieldShareLink,
@@ -1145,6 +1149,7 @@ class _AddSheetState extends State<_AddSheet> with SingleTickerProviderStateMixi
                         controller: _urlController,
                         autocorrect: false,
                         keyboardType: TextInputType.url,
+                        textDirection: TextDirection.ltr,
                         onChanged: (_) => _clearError(1),
                         decoration: InputDecoration(
                           labelText: l10n.fieldSubscriptionUrl,

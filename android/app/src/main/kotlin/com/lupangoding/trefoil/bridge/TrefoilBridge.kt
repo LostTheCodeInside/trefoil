@@ -31,6 +31,7 @@ import com.lupangoding.trefoil.core.ServiceState
 import com.lupangoding.trefoil.core.TrefoilVpnService
 import com.lupangoding.trefoil.core.TrefoilWidgetProvider
 import com.lupangoding.trefoil.core.TunnelStage
+import com.lupangoding.trefoil.core.UsageHistory
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
@@ -39,6 +40,7 @@ import io.nekohasekai.libxray.Libxray
 import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.StatusMessage
 import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -101,6 +103,20 @@ class TrefoilBridge(private val activity: Activity, messenger: BinaryMessenger) 
     @Volatile
     private var lastGroups: List<Map<String, Any?>> = emptyList()
 
+    /**
+     * What the group stream was last given, so a report identical to it is not
+     * encoded and decoded again. Null means the next report goes through whatever it
+     * holds. Main thread only.
+     */
+    private var sentGroups: List<Map<String, Any?>>? = null
+
+    /**
+     * Whether the activity is on screen. Nothing is streamed from the core while it
+     * is not: no one can see it, and the core would be woken every second to send it.
+     * Main thread only.
+     */
+    private var visible = false
+
     /** Current quick routing mode, empty until the core reports one. */
     @Volatile
     private var clashMode: String = ""
@@ -125,38 +141,43 @@ class TrefoilBridge(private val activity: Activity, messenger: BinaryMessenger) 
     @Volatile
     private var lastStatus: StatusMessage? = null
 
+    // Every callback below runs on the main thread (see deliver), so what is kept and
+    // what is sent to Flutter change together.
     private val coreClient = CoreClient(
         context = activity,
         onStatus = { status ->
             lastStatus = status
-            main.post { emitStatus() }
+            emitStatus()
         },
         onLogs = { batch ->
-            main.post {
-                val sink = logSink ?: return@post
+            logSink?.success(
                 if (batch.isEmpty()) {
-                    sink.success(emptyList<Map<String, Any?>>())
+                    emptyList<Map<String, Any?>>()
                 } else {
-                    sink.success(batch.map { mapOf("level" to it.first, "message" to it.second) })
-                }
-            }
+                    batch.map { mapOf("level" to it.first, "message" to it.second) }
+                },
+            )
         },
         onGroups = { groups ->
             lastGroups = groups
-            main.post { groupSink?.success(groups) }
+            sendGroups(groups)
         },
         onClashMode = { mode ->
             clashMode = mode
-            main.post { emitStatus() }
+            emitStatus()
         },
         onConnectedChange = { connected ->
             if (!connected) {
                 lastStatus = null
                 lastGroups = emptyList()
                 clashMode = ""
+                // The next core may well report exactly what this one did, and the
+                // screen drops its groups when the tunnel goes down.
+                sentGroups = null
             }
-            main.post { emitStatus() }
+            emitStatus()
         },
+        deliver = { main.post(it) },
     )
 
     fun attach() {
@@ -205,7 +226,8 @@ class TrefoilBridge(private val activity: Activity, messenger: BinaryMessenger) 
                 trafficSink = events
                 lastTrafficAt = 0L
                 syncConnectionsClient()
-                main.postDelayed(trafficTicker, TRAFFIC_INTERVAL_MS)
+                // Off screen, onStart starts the ticker instead.
+                if (visible) main.postDelayed(trafficTicker, TRAFFIC_INTERVAL_MS)
             }
 
             override fun onCancel(arguments: Any?) {
@@ -218,11 +240,13 @@ class TrefoilBridge(private val activity: Activity, messenger: BinaryMessenger) 
         groupChannel.setStreamHandler(object : EventChannel.StreamHandler {
             override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                 groupSink = events
-                if (lastGroups.isNotEmpty()) events?.success(lastGroups)
+                sentGroups = null
+                if (lastGroups.isNotEmpty()) sendGroups(lastGroups)
             }
 
             override fun onCancel(arguments: Any?) {
                 groupSink = null
+                sentGroups = null
             }
         })
 
@@ -240,11 +264,10 @@ class TrefoilBridge(private val activity: Activity, messenger: BinaryMessenger) 
                         connectionsClient.stop()
                     }
                     session = state.startedAt
-                    coreClient.start()
                 } else {
                     session = 0L
-                    coreClient.stop()
                 }
+                syncCoreClient()
                 // The connections subscription cannot be made before the core is up,
                 // and a screen that subscribed while disconnected would otherwise
                 // never be given one.
@@ -254,6 +277,56 @@ class TrefoilBridge(private val activity: Activity, messenger: BinaryMessenger) 
         }
     }
 
+    /** The activity is on screen again: subscribe afresh, so it gets the whole state. */
+    fun onStart() {
+        visible = true
+        // The subscription below replays everything, groups included, and the screen
+        // may have changed its own copy while it was away.
+        sentGroups = null
+        syncCoreClient()
+        syncConnectionsClient()
+        if (trafficSink != null) {
+            lastTrafficAt = 0L
+            main.removeCallbacks(trafficTicker)
+            main.postDelayed(trafficTicker, TRAFFIC_INTERVAL_MS)
+        }
+        emitStatus()
+        // The service writes the usage counts only every few minutes, and the screens
+        // read them from disk.
+        if (ServiceState.current.stage == TunnelStage.STARTED) {
+            scope.launch(Dispatchers.IO) {
+                UsageHistory.flush(activity)
+                ServerUsage.flush(activity)
+            }
+        }
+    }
+
+    /** The activity is off screen: stop every stream from the core until [onStart]. */
+    fun onStop() {
+        visible = false
+        main.removeCallbacks(trafficTicker)
+        syncCoreClient()
+        syncConnectionsClient()
+    }
+
+    /**
+     * Starts or stops the core subscription to match the tunnel and the screen.
+     *
+     * Both start and stop are idempotent, so this can be called from any of the
+     * things that change the answer.
+     */
+    private fun syncCoreClient() {
+        if (visible && ServiceState.current.stage == TunnelStage.STARTED) coreClient.start() else coreClient.stop()
+    }
+
+    /** Sends [groups] unless the group stream was last given exactly the same. */
+    private fun sendGroups(groups: List<Map<String, Any?>>) {
+        val sink = groupSink ?: return
+        if (groups == sentGroups) return
+        sentGroups = groups
+        sink.success(groups)
+    }
+
     /**
      * Starts or stops the shared connections subscription to match demand.
      *
@@ -261,7 +334,7 @@ class TrefoilBridge(private val activity: Activity, messenger: BinaryMessenger) 
      * things that change the answer.
      */
     private fun syncConnectionsClient() {
-        val wanted = (connectionSink != null || trafficSink != null) &&
+        val wanted = visible && (connectionSink != null || trafficSink != null) &&
             ServiceState.current.stage == TunnelStage.STARTED
         if (wanted) connectionsClient.start() else connectionsClient.stop()
     }
@@ -385,9 +458,13 @@ class TrefoilBridge(private val activity: Activity, messenger: BinaryMessenger) 
                 val enabled = args as? Boolean ?: false
                 AppPrefs.setMemoryLimit(activity, enabled)
                 // Applied at once rather than at the next setup: someone reaching for
-                // this is being killed for memory now.
-                runCatching { Libruntime.setLowMemory(enabled) }
-                result.success(null)
+                // this is being killed for memory now. Not on the main thread: this can
+                // be the first call into Go, which loads the cores first. One at a time,
+                // so quick toggles land in the order they were made.
+                scope.launch {
+                    withContext(runtimeLane) { runCatching { Libruntime.setLowMemory(enabled) } }
+                    result.success(null)
+                }
             }
             "debugMode" -> result.success(AppPrefs.debug(activity))
             "setDebugMode" -> {
@@ -410,7 +487,12 @@ class TrefoilBridge(private val activity: Activity, messenger: BinaryMessenger) 
                 (args as? String)?.takeIf { it.isNotEmpty() }?.let { ServerUsage.forget(activity, it) }
                 result.success(null)
             }
-            "urlTest" -> answer(result) { coreClient.urlTest(args as? String ?: "proxy") }
+            "urlTest" -> {
+                // The screen waits for the next report to say the test is over, and a
+                // test that changed nothing reports the same groups again.
+                sentGroups = null
+                answer(result) { coreClient.urlTest(args as? String ?: "proxy") }
+            }
             "selectOutbound" -> {
                 @Suppress("UNCHECKED_CAST")
                 val map = args as? Map<String, Any?>
@@ -741,12 +823,18 @@ class TrefoilBridge(private val activity: Activity, messenger: BinaryMessenger) 
         configVersion: Any?,
     ) {
         LibboxRuntime.ensureSetup(activity)
-        // Reject a broken config here rather than letting the service start, fail, and
-        // surface as a mystery "disconnected".
-        Libbox.checkConfig(config)
-        // Validate Xray's config too, for the same reason: a failure here is far
-        // clearer than a tunnel that comes up and never carries data.
-        if (xrayConfig != null) Libxray.test(xrayConfig)
+        // Both checks below parse the whole config, and the service parses it again to
+        // start. A reconnect on the config that passed last time is spared them.
+        val hash = configHash(config, xrayConfig)
+        if (hash != checkedConfig) {
+            // Reject a broken config here rather than letting the service start, fail,
+            // and surface as a mystery "disconnected".
+            Libbox.checkConfig(config)
+            // Validate Xray's config too, for the same reason: a failure here is far
+            // clearer than a tunnel that comes up and never carries data.
+            if (xrayConfig != null) Libxray.test(xrayConfig)
+            checkedConfig = hash
+        }
         LibboxRuntime.writeConfig(activity, config)
         LibboxRuntime.writeXrayConfig(activity, xrayConfig)
         // Not validated ahead of time the way Xray's is: the AmneziaWG library has no
@@ -757,6 +845,17 @@ class TrefoilBridge(private val activity: Activity, messenger: BinaryMessenger) 
         LibboxRuntime.writeAmneziaSocks(activity, amneziaSocks.takeIf { amneziaConfig != null })
         // With the files it describes, so the two cannot disagree.
         AppPrefs.rememberConfigVersion(activity, (configVersion as? Number)?.toInt() ?: 0)
+    }
+
+    private fun configHash(config: String, xrayConfig: String?): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update(config.toByteArray())
+        // Tells "no Xray config" apart from an empty one.
+        if (xrayConfig != null) {
+            digest.update(0.toByte())
+            digest.update(xrayConfig.toByteArray())
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     private fun stop(result: MethodChannel.Result) {
@@ -977,6 +1076,16 @@ class TrefoilBridge(private val activity: Activity, messenger: BinaryMessenger) 
     }
 
     private companion object {
+        /** Where the Go runtime's settings are changed, one call at a time. */
+        val runtimeLane = Dispatchers.IO.limitedParallelism(1)
+
+        /**
+         * The hash of the last config that passed the checks in writeStart. Kept for
+         * the process rather than the activity, which can be recreated.
+         */
+        @Volatile
+        var checkedConfig: String? = null
+
         const val REQUEST_VPN_CONSENT = 0x7401
         const val REQUEST_NOTIFICATIONS = 0x7402
         const val REQUEST_SAVE_FILE = 0x7403

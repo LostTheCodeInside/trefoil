@@ -35,6 +35,16 @@ class MainActivity : FlutterActivity() {
         if (!restored && !fromRecents) incoming?.offer(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        bridge?.onStart()
+    }
+
+    override fun onStop() {
+        bridge?.onStop()
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         incoming?.offer(intent)

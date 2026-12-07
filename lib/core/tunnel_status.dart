@@ -188,8 +188,8 @@ class OutboundItem {
     testedAt: (map['testedAt'] as num?)?.toInt() ?? 0,
   );
 
-  // Compared by value: the core republishes its groups every second whether or not a
-  // reading moved, and only a real change is worth redrawing the server list for.
+  // Compared by value: the same groups are sent again on resume and before a latency
+  // test, and only a real change is worth redrawing the server list for.
   @override
   bool operator ==(Object other) =>
       other is OutboundItem &&

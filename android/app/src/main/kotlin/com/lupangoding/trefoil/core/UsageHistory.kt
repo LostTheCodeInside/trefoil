@@ -23,8 +23,14 @@ object UsageHistory {
     /** Long enough to answer "how much this month", short enough to stay small. */
     private const val KEEP_DAYS = 90
 
-    /** Status arrives every second; writing that often would be pointless disk churn. */
-    private const val FLUSH_AFTER_MS = 30_000L
+    /**
+     * Status arrives every second; writing that often would be pointless churn. The
+     * counts wait in memory and are also written when the tunnel stops, when the
+     * screen goes off, when Android asks for memory back, when the app comes to the
+     * front, and when the date changes. A kill gives no warning, so it costs at most
+     * this much.
+     */
+    private const val FLUSH_AFTER_MS = 2 * 60_000L
 
     private val dayFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
 
@@ -33,6 +39,9 @@ object UsageHistory {
     private var pendingUp = 0L
     private var pendingDown = 0L
     private var lastFlush = 0L
+
+    /** The day the pending counts were made on, which is the day they are written to. */
+    private var pendingDay: String? = null
 
     /** Called on every status tick with the session's running totals. */
     @Synchronized
@@ -46,10 +55,15 @@ object UsageHistory {
             if (downlinkTotal >= lastDownlinkTotal) downlinkTotal - lastDownlinkTotal else downlinkTotal
         lastUplinkTotal = uplinkTotal
         lastDownlinkTotal = downlinkTotal
-        pendingUp += up
-        pendingDown += down
 
         val now = System.currentTimeMillis()
+        val today = dayFormat.format(now)
+        // Yesterday's counts go to yesterday, before today's are added to them.
+        if (pendingDay != null && pendingDay != today) flush(context)
+        pendingUp += up
+        pendingDown += down
+        if (pendingDay == null && (pendingUp != 0L || pendingDown != 0L)) pendingDay = today
+
         if (now - lastFlush >= FLUSH_AFTER_MS) flush(context)
     }
 
@@ -68,17 +82,18 @@ object UsageHistory {
 
         val file = file(context)
         val root = runCatching { JSONObject(file.readText()) }.getOrElse { JSONObject() }
-        val today = dayFormat.format(System.currentTimeMillis())
-        val day = root.optJSONObject(today) ?: JSONObject()
+        val date = pendingDay ?: dayFormat.format(System.currentTimeMillis())
+        val day = root.optJSONObject(date) ?: JSONObject()
         day.put("up", day.optLong("up") + pendingUp)
         day.put("down", day.optLong("down") + pendingDown)
-        root.put(today, day)
+        root.put(date, day)
 
         prune(root)
         // Kept until it is on disk: a write that failed is tried again with the next.
         runCatching { AtomicFiles.write(file, root.toString()) }.onSuccess {
             pendingUp = 0
             pendingDown = 0
+            pendingDay = null
         }
     }
 

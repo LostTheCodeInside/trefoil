@@ -18,8 +18,13 @@ import org.json.JSONObject
  */
 object ServerUsage {
 
-    /** Status arrives every second; writing that often would be pointless churn. */
-    private const val FLUSH_AFTER_MS = 30_000L
+    /**
+     * Status arrives every second; writing that often would be pointless churn. The
+     * counts wait in memory and are also written when the tunnel stops, when the
+     * screen goes off, when Android asks for memory back, and when the app comes to
+     * the front. A kill gives no warning, so it costs at most this much.
+     */
+    private const val FLUSH_AFTER_MS = 2 * 60_000L
 
     /**
      * Servers to remember, at most.
@@ -77,6 +82,12 @@ object ServerUsage {
     @Synchronized
     fun reset(context: Context) {
         flush(context)
+        // A session that ended without naming its server. Dropped rather than guessed
+        // at: a total under the wrong server is worse than one that is a little short.
+        if (active.isEmpty()) {
+            pendingUp = 0
+            pendingDown = 0
+        }
         lastUplinkTotal = 0
         lastDownlinkTotal = 0
         // The next session may be another server's, and it is the core that says whose.
@@ -87,13 +98,9 @@ object ServerUsage {
     fun flush(context: Context) {
         lastFlush = System.currentTimeMillis()
         if (pendingUp == 0L && pendingDown == 0L) return
-        // Nowhere to put it. Dropped rather than guessed at: a total under the wrong
-        // server is worse than one that is a little short.
-        if (active.isEmpty()) {
-            pendingUp = 0
-            pendingDown = 0
-            return
-        }
+        // Not named yet. Kept for the server the core names next ([setActive]), or
+        // dropped by [reset] if the session ends first.
+        if (active.isEmpty()) return
 
         val file = file(context)
         val root = runCatching { JSONObject(file.readText()) }.getOrElse { JSONObject() }

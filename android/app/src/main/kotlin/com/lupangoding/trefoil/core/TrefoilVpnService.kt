@@ -35,7 +35,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -54,7 +53,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  */
 class TrefoilVpnService : VpnService(), CommandServerHandler {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val scope = CoroutineScope(SupervisorJob() + lane)
     private val platform by lazy { PlatformInterfaceImpl(this) }
     private var commandServer: CommandServer? = null
 
@@ -83,6 +82,21 @@ class TrefoilVpnService : VpnService(), CommandServerHandler {
     /** The reporting interval [statusClient] was started with, so a change can restart it. */
     @Volatile
     private var statusInterval = 0
+
+    /**
+     * The interval the watchdog judges silence by. The slower of the old and the new
+     * while a resubscribe has yet to report: the last report came on the old one's
+     * schedule, and judging it by a shorter one would restart a healthy tunnel.
+     */
+    @Volatile
+    private var watchInterval = 0
+
+    /** What [statusClient] was started for, so it can be resubscribed when the screen turns. */
+    @Volatile
+    private var statusProfile = ""
+
+    @Volatile
+    private var statusSession = 0
 
     /**
      * Held only when the user asks for it.
@@ -467,7 +481,7 @@ class TrefoilVpnService : VpnService(), CommandServerHandler {
                 delay(WATCHDOG_TICK_MS)
                 if (!isCurrent(mine)) return@launch
                 val now = SystemClock.uptimeMillis()
-                if (supervisor.isStale(now, lastStatusAt, statusInterval)) {
+                if (supervisor.isStale(now, lastStatusAt, watchInterval)) {
                     // Under the name it goes by now, which a live switch changes.
                     restartTunnel(activeServer ?: profileName)
                     return@launch
@@ -482,6 +496,23 @@ class TrefoilVpnService : VpnService(), CommandServerHandler {
         resetter.onNetworkChanged()
     }
 
+    /** Android may kill the process next, and the usage counts are only in memory. */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        flushUsage()
+    }
+
+    /**
+     * Writes the usage counted so far. Done whenever the process is more likely to be
+     * killed soon, since a kill gives no warning and loses what was not written.
+     */
+    private fun flushUsage() {
+        scope.launch {
+            UsageHistory.flush(this@TrefoilVpnService)
+            ServerUsage.flush(this@TrefoilVpnService)
+        }
+    }
+
     /** The user revoked VPN consent, or another VPN app took over. */
     override fun onRevoke() {
         stopTunnel(text(R.string.error_vpn_revoked))
@@ -491,17 +522,29 @@ class TrefoilVpnService : VpnService(), CommandServerHandler {
         // Guard against Android destroying us without an explicit stop.
         if (!stopping.getAndSet(true)) {
             generation.incrementAndGet()
-            // On the scope, behind whatever it is in the middle of: torn down from here
-            // at the same moment, a start under way went on building on what had just
-            // been closed. With a limit, because this is the main thread and a core that
-            // has wedged would otherwise take the app with it.
-            runBlocking {
-                withTimeoutOrNull(DESTROY_PATIENCE_MS) { scope.launch { teardown() }.join() }
-            }
-            platform.closeTun()
+            // Said now rather than once the teardown is done: a start arriving meanwhile
+            // goes to a new instance, which must see nothing running and start, and its
+            // start queues behind this teardown on the shared lane.
             ServiceState.update(TunnelStage.STOPPED)
+            // On the lane, behind whatever it is in the middle of: torn down from here
+            // at the same moment, a start under way went on building on what had just
+            // been closed. Not on [scope], which is cancelled below and would drop a
+            // teardown that had not begun yet, leaving the core running.
+            val done = CoroutineScope(lane).launch { teardown() }
+            // Not waited for here, on the main thread. If it wedges, our own descriptors
+            // are closed anyway. That alone does not take the device down: the core
+            // holds a duplicate of its descriptor, and the device stays up until the
+            // core closes it or the process ends.
+            CoroutineScope(Dispatchers.Default).launch {
+                if (withTimeoutOrNull(DESTROY_PATIENCE_MS) { done.join() } == null) platform.closeTun()
+            }
         }
         runCatching { unregisterReceiver(screenReceiver) }
+        // Here, whichever path got us here: receivers still registered on the service
+        // once onDestroy is over are reported as leaked, and a teardown may still be
+        // running on another thread. It repeats this harmlessly.
+        resetter.close()
+        platform.closeReceivers()
         scope.cancel()
         super.onDestroy()
     }
@@ -588,12 +631,19 @@ class TrefoilVpnService : VpnService(), CommandServerHandler {
     /**
      * Subscribes to core status and rewrites the notification as throughput changes.
      *
-     * Rate is whatever the command server publishes (once a second). The notification
-     * is marked only-alert-once, so replacing it this often is silent.
+     * Reports come at the interval the user chose, or every
+     * [SCREEN_OFF_STATUS_INTERVAL_S] while the screen is off. The notification is
+     * marked only-alert-once, so replacing it this often is silent.
      */
     private fun startStatusUpdates(profileName: String, mine: Int) {
         statusClient?.stop()
-        statusInterval = AppPrefs.notificationIntervalSeconds(this)
+        val interval = wantedStatusInterval()
+        watchInterval = maxOf(statusInterval, interval)
+        statusInterval = interval
+        statusProfile = profileName
+        statusSession = mine
+        // The core's first report counts nothing as moved yet.
+        var first = true
         statusClient = CoreClient(
             context = this,
             onStatus = report@{ status ->
@@ -601,6 +651,8 @@ class TrefoilVpnService : VpnService(), CommandServerHandler {
                 if (!isCurrent(mine)) return@report
                 // The watchdog's only evidence that the core is alive.
                 lastStatusAt = SystemClock.uptimeMillis()
+                // Not from a client being replaced, which reports on its own schedule.
+                if (interval == statusInterval) watchInterval = interval
                 UsageHistory.observe(this, status.uplinkTotal, status.downlinkTotal)
                 ServerUsage.observe(this, status.uplinkTotal, status.downlinkTotal)
                 // Read every tick rather than captured once: the user can change it
@@ -613,16 +665,20 @@ class TrefoilVpnService : VpnService(), CommandServerHandler {
                 // The interval is baked into the subscription, so changing it means
                 // resubscribing. Done here rather than deferred to the next connect,
                 // because a setting that appears to do nothing reads as broken.
-                if (AppPrefs.notificationIntervalSeconds(this) != statusInterval) {
+                if (wantedStatusInterval() != statusInterval) {
                     onScope(mine) {
-                        if (AppPrefs.notificationIntervalSeconds(this) != statusInterval) {
+                        if (wantedStatusInterval() != statusInterval) {
                             startStatusUpdates(profileName, mine)
                         }
                     }
                     return@report
                 }
+                if (first) {
+                    first = false
+                    return@report
+                }
                 updateNotification(
-                    notificationContent(notificationTitle(activeServer ?: profileName), mode, status),
+                    notificationContent(notificationTitle(activeServer ?: profileName), mode, status, interval),
                 )
             },
             onLogs = {},
@@ -642,7 +698,23 @@ class TrefoilVpnService : VpnService(), CommandServerHandler {
             },
             onClashMode = {},
             onConnectedChange = {},
-        ).also { it.start(statusInterval) }
+            // Logs and the quick mode are the screen's business, not the notification's.
+            uiStreams = false,
+        ).also { it.start(interval) }
+    }
+
+    /** How often the core should report: rarely while the screen is off, when only the totals and the watchdog read it. */
+    private fun wantedStatusInterval(): Int =
+        if (screenOn) AppPrefs.notificationIntervalSeconds(this) else SCREEN_OFF_STATUS_INTERVAL_S
+
+    /** Resubscribes at the interval [wantedStatusInterval] now asks for, if the tunnel is up. */
+    private fun retuneStatusUpdates() {
+        val mine = statusSession
+        onScope(mine) {
+            if (statusClient != null && wantedStatusInterval() != statusInterval) {
+                startStatusUpdates(statusProfile, mine)
+            }
+        }
     }
 
     /**
@@ -734,12 +806,14 @@ class TrefoilVpnService : VpnService(), CommandServerHandler {
         title: String,
         mode: String,
         status: io.nekohasekai.libbox.StatusMessage,
+        intervalSeconds: Int,
     ): NotificationContent {
         if (mode == AppPrefs.SPEED_OFF || !status.trafficAvailable) {
             return NotificationContent(title, text(R.string.status_connected), null, null)
         }
         val session = formatted(status.uplinkTotal + status.downlinkTotal)
-        val headline = rates(status.downlink, status.uplink)
+        // The core reports bytes moved since its last report, not per second.
+        val headline = rates(status.downlink / intervalSeconds, status.uplink / intervalSeconds)
         val client = trafficClient
         if (mode != AppPrefs.SPEED_SPLIT || client == null) {
             return NotificationContent(title, headline, null, session)
@@ -894,9 +968,10 @@ class TrefoilVpnService : VpnService(), CommandServerHandler {
      * content is held instead and posted the moment the screen comes back, so what
      * the user sees on waking is current.
      *
-     * Status keeps flowing regardless: the watchdog and the traffic totals depend on
-     * it. Only the redraw is skipped.
+     * Status keeps flowing regardless, less often: the watchdog and the traffic totals
+     * depend on it. See [wantedStatusInterval].
      */
+    @Volatile
     private var screenOn = true
     private var heldContent: NotificationContent? = null
     private val notificationLock = Any()
@@ -908,6 +983,8 @@ class TrefoilVpnService : VpnService(), CommandServerHandler {
                 if (screenOn) heldContent.also { heldContent = null } else null
             }
             if (held != null && !stopping.get()) updateNotification(held)
+            if (!stopping.get()) retuneStatusUpdates()
+            if (!screenOn) flushUsage()
         }
     }
 
@@ -936,8 +1013,21 @@ class TrefoilVpnService : VpnService(), CommandServerHandler {
         private const val CHANNEL_STATUS = "tunnel_status"
         private const val CHANNEL_CORE = "core_messages"
 
-        /** Short of the five seconds after which Android calls an app unresponsive. */
+        /** How long a teardown after onDestroy has before our descriptors are closed anyway. */
         private const val DESTROY_PATIENCE_MS = 3_000L
+
+        /**
+         * Where every start and stop runs, one at a time. Shared by all instances: one
+         * destroyed without a stop tears down after it has gone, and a new instance
+         * started meanwhile must not bring the cores up underneath that.
+         */
+        private val lane = Dispatchers.IO.limitedParallelism(1)
+
+        /**
+         * The status interval while the screen is off. The watchdog allows five of
+         * them, so a core that wedges then is noticed in a little over a minute.
+         */
+        private const val SCREEN_OFF_STATUS_INTERVAL_S = 15
 
         /**
          * How often the watchdog looks. Well under the shortest staleness threshold,

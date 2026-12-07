@@ -467,10 +467,6 @@
   "actionClear": "Clear",
   "autoCheckIp": "Check exit address",
   "autoCheckIpBody": "Ask what address the outside world sees after connecting. This is a request to a third party",
-  "testUrl": "Connection test URL",
-  "testUrlBody": "Must answer quickly with an empty body",
-  "testInterval": "Latency test interval",
-  "testIntervalBody": "How often the fastest server is re-measured",
   "warpLicense": "WARP+ licence key",
   "warpLicenseBody": "Attaches a WARP+ key to this account",
   "warpLicenseNotSet": "Not set",
@@ -480,6 +476,12 @@
   "warpEndpointBody": "Cloudflare answers on many addresses; try another if this network blocks the usual one",
   "warpEndpointAuto": "As registered",
   "warpPort": "WARP port",
+  "warpOffKept": "Off — the account and any WARP+ key are kept",
+  "warpDelete": "Delete WARP account",
+  "warpDeleteBody": "Forgets the account and its WARP+ key",
+  "warpDeleteTitle": "Delete the WARP account?",
+  "warpDeleteConfirm": "Its WARP+ key is lost with it. Turning WARP on again registers a new free account.",
+  "actionDelete": "Delete",
   "strictRoute": "Strict route",
   "strictRouteBody": "Stop other apps escaping the tunnel with their own bypass",
   "mixedPort": "Local proxy port",
@@ -505,14 +507,6 @@
   "fragmentPackets": "Packets",
   "fragmentLength": "Fragment size",
   "fragmentInterval": "Fragment delay",
-  "minutesValue": "{value, plural, =1{1 minute} other{{value} minutes}}",
-  "@minutesValue": {
-    "placeholders": {
-      "value": {
-        "type": "int"
-      }
-    }
-  },
   "settingsLogsBody": "What the core is doing right now",
   "notificationInterval": "Update interval",
   "notificationIntervalBody": "How often the ongoing notification refreshes. The app's own readout is unaffected",

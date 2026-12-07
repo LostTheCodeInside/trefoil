@@ -33,6 +33,8 @@ class WarpSettingsScreen extends StatelessWidget {
                   ? l10n.warpRegistering
                   : routing.hasWarp
                   ? l10n.warpRegistered
+                  : routing.warp != null
+                  ? l10n.warpOffKept
                   : l10n.warpOffBody,
             ),
             secondary: controller.isRegisteringWarp
@@ -112,9 +114,43 @@ class WarpSettingsScreen extends StatelessWidget {
               },
             ),
           ],
+          // Turning WARP off keeps the account, so a paid key survives it; this is
+          // the only way to forget one.
+          if (routing.warp != null && !controller.isRegisteringWarp) ...[
+            const Divider(height: 32),
+            SettingsTile(
+              icon: Icons.delete_outline,
+              title: l10n.warpDelete,
+              subtitle: l10n.warpDeleteBody,
+              onTap: () => _confirmDelete(context),
+            ),
+          ],
         ],
       ),
     );
+  }
+
+  static Future<void> _confirmDelete(BuildContext context) async {
+    final l10n = AppLocalizations.of(context);
+    final controller = TunnelScope.read(context);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(l10n.warpDeleteTitle),
+        content: Text(l10n.warpDeleteConfirm),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: Text(l10n.actionCancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: Text(l10n.actionDelete),
+          ),
+        ],
+      ),
+    );
+    if (confirmed ?? false) await controller.deleteWarp();
   }
 
   /// Asks for the key, then reports the outcome where the user is looking.

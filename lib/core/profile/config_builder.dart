@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 
 import 'loopback_auth.dart';
@@ -64,8 +65,6 @@ class ConfigBuilder {
     this.strictRoute = true,
     this.fakeDns = false,
     this.resolveDestination = false,
-    this.testUrl = defaultTestUrl,
-    this.testIntervalMinutes = 3,
     this.mixedPort = 0,
     this.directPort = 0,
     this.shareInLocalNetwork = false,
@@ -128,12 +127,6 @@ class ConfigBuilder {
   /// Without it an IP-based rule set cannot match a connection made by name, because
   /// at that point there is no address to compare.
   final bool resolveDestination;
-
-  /// What the latency test fetches. Must answer fast and with an empty body.
-  final String testUrl;
-
-  /// How often the `auto` group re-measures its members.
-  final int testIntervalMinutes;
 
   /// A local SOCKS/HTTP proxy on this port, or 0 for none.
   ///
@@ -275,10 +268,6 @@ class ConfigBuilder {
   static const modeGlobal = 'Global';
   static const modeDirect = 'Direct';
 
-  /// Generates a 204 with an empty body, so a latency measurement is not skewed by
-  /// download size.
-  static const defaultTestUrl = 'https://www.gstatic.com/generate_204';
-
   /// Ranges sing-box itself documents for fake DNS. Inside the reserved
   /// benchmarking block, so they cannot collide with anything routable.
   static const fakeIpV4Range = '198.18.0.0/15';
@@ -303,8 +292,6 @@ class ConfigBuilder {
     bool? strictRoute,
     bool? fakeDns,
     bool? resolveDestination,
-    String? testUrl,
-    int? testIntervalMinutes,
     int? mixedPort,
     int? directPort,
     bool? shareInLocalNetwork,
@@ -333,8 +320,6 @@ class ConfigBuilder {
     strictRoute: strictRoute ?? this.strictRoute,
     fakeDns: fakeDns ?? this.fakeDns,
     resolveDestination: resolveDestination ?? this.resolveDestination,
-    testUrl: testUrl ?? this.testUrl,
-    testIntervalMinutes: testIntervalMinutes ?? this.testIntervalMinutes,
     mixedPort: mixedPort ?? this.mixedPort,
     directPort: directPort ?? this.directPort,
     shareInLocalNetwork: shareInLocalNetwork ?? this.shareInLocalNetwork,
@@ -371,8 +356,6 @@ class ConfigBuilder {
     'strictRoute': strictRoute,
     'fakeDns': fakeDns,
     'resolveDestination': resolveDestination,
-    'testUrl': testUrl,
-    'testIntervalMinutes': testIntervalMinutes,
     'mixedPort': mixedPort,
     'directPort': directPort,
     'shareInLocalNetwork': shareInLocalNetwork,
@@ -403,7 +386,8 @@ class ConfigBuilder {
   ///
   /// 2: authenticated loopback hand-off to the other cores, strict route by default.
   /// 3: rules apply in the order they are listed.
-  static const generatedConfigVersion = 3;
+  /// 4: no `auto` group, whose start-up test probed every server on each connect.
+  static const generatedConfigVersion = 4;
 
   /// Settings written before versioning existed are version 1.
   static bool _predatesVersion2(Map<String, Object?> map) =>
@@ -443,8 +427,6 @@ class ConfigBuilder {
     strictRoute: _predatesVersion2(map) || (map['strictRoute'] as bool? ?? true),
     fakeDns: map['fakeDns'] as bool? ?? false,
     resolveDestination: map['resolveDestination'] as bool? ?? false,
-    testUrl: map['testUrl'] as String? ?? defaultTestUrl,
-    testIntervalMinutes: (map['testIntervalMinutes'] as num?)?.toInt() ?? 3,
     mixedPort: (map['mixedPort'] as num?)?.toInt() ?? 0,
     directPort: (map['directPort'] as num?)?.toInt() ?? 0,
     shareInLocalNetwork: map['shareInLocalNetwork'] as bool? ?? false,
@@ -480,7 +462,9 @@ class ConfigBuilder {
   /// Cloudflare WARP, present only once an account has been registered.
   static const warpTag = 'warp';
 
-  /// A urltest group inside the selector, so "fastest" is a choice like any server.
+  /// The urltest group older configs put inside the selector. Nothing can choose it
+  /// and its start-up test probed every server on each connect, so it is no longer
+  /// generated; the tag stays reserved so a server cannot take it.
   static const autoTag = 'auto';
   static const directTag = 'direct';
 
@@ -505,6 +489,35 @@ class ConfigBuilder {
   }) => const JsonEncoder.withIndent(
     '  ',
   ).convert(buildMap(selected, servers: servers, ruleSetPaths: ruleSetPaths, loopback: loopback));
+
+  /// From this many servers on, [buildOffThread] hands the work to another isolate.
+  /// Below it, starting one costs more than the frames it would save.
+  static const offThreadServers = 100;
+
+  /// [build], off the UI isolate once the list is long enough to cost frames: the
+  /// config for a few hundred servers runs to hundreds of kilobytes.
+  Future<String> buildOffThread(
+    Outbound selected, {
+    List<Outbound> servers = const [],
+    Map<String, String> ruleSetPaths = const {},
+    LoopbackAuth? loopback,
+  }) async {
+    if (servers.length < offThreadServers) {
+      return build(selected, servers: servers, ruleSetPaths: ruleSetPaths, loopback: loopback);
+    }
+    return _buildOffThread(this, selected, servers, ruleSetPaths, loopback);
+  }
+
+  // Static, so the closure carries its arguments and nothing else.
+  static Future<String> _buildOffThread(
+    ConfigBuilder builder,
+    Outbound selected,
+    List<Outbound> servers,
+    Map<String, String> ruleSetPaths,
+    LoopbackAuth? loopback,
+  ) => Isolate.run(
+    () => builder.build(selected, servers: servers, ruleSetPaths: ruleSetPaths, loopback: loopback),
+  );
 
   /// [servers] is the full list, so the core can measure and switch between them
   /// without a reconnect. Only the ones sing-box can run natively are included;
@@ -542,31 +555,22 @@ class ConfigBuilder {
         {
           'type': 'selector',
           'tag': proxyTag,
-          'outbounds': [if (memberTags.length > 1) autoTag, ...memberTags],
+          // The servers and nothing else: a urltest group here would test every one
+          // of them each time the tunnel starts, and again inside each manual test.
+          'outbounds': memberTags,
           'default': selected.tag,
           // Switching servers should not tear down downloads already in flight.
           'interrupt_exist_connections': false,
         },
-        if (memberTags.length > 1)
-          {
-            'type': 'urltest',
-            'tag': autoTag,
-            'outbounds': memberTags,
-            'url': testUrl,
-            'interval': '${testIntervalMinutes}m',
-            // Do not flap between servers whose latency differs by noise.
-            'tolerance': 50,
-            'interrupt_exist_connections': false,
-          },
         ...outbounds,
         {'type': 'direct', 'tag': directTag},
       ],
       // Omitted entirely rather than left empty: sing-box rejects an endpoint list
       // that is present and has nothing in it.
-      if (endpoints.isNotEmpty || routing.warp != null)
+      if (endpoints.isNotEmpty || routing.hasWarp)
         'endpoints': [
           ...endpoints,
-          if (routing.warp case final warp?)
+          if (routing.warp case final warp? when routing.hasWarp)
             warp.toEndpoint(
               tag: warpTag,
               detour: routing.warpThroughProxy ? proxyTag : null,

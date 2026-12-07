@@ -99,7 +99,8 @@ class TunnelChannel {
   /// Switches the quick routing mode without reconnecting.
   Future<void> setMode(String mode) => _invoke<void>('setMode', mode);
 
-  /// Measures every member of a group; results arrive on [groups].
+  /// Measures every member of a group, or the one outbound named; results arrive
+  /// on [groups].
   Future<void> urlTest([String group = 'proxy']) => _invoke<void>('urlTest', group);
 
   /// Switches the active server without restarting the tunnel.

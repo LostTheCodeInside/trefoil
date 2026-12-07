@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:collection';
+import 'dart:isolate';
 
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show listEquals, visibleForTesting;
 import 'package:flutter/widgets.dart';
 // Narrowed deliberately: this layer holds app state, not UI, and ThemeMode is
 // the only thing it needs from Material.
@@ -35,8 +36,8 @@ import 'tunnel_status.dart';
 /// later is mechanical: the streams and the store below stay exactly as they are.
 ///
 /// Not everything here goes through [notifyListeners], and that distinction matters
-/// more than it looks. Three of the native streams publish once a second for as long
-/// as the tunnel is up — traffic counters, log lines, latency measurements. Routing
+/// more than it looks. Three of the native streams publish often for as long as the
+/// tunnel is up — traffic counters, log lines, latency measurements. Routing
 /// those through the one notifier every widget listens to meant a byte counter
 /// ticking over rebuilt the entire tree, `MaterialApp` included, once a second
 /// forever. So they are published on their own [Listenable]s ([telemetry],
@@ -270,6 +271,9 @@ class TunnelController extends ChangeNotifier {
   /// encoder already knows how to walk them.
   String? _appliedSettingsEncoded;
 
+  /// The per-app rules the running tunnel was started with. See [appIsTunnelled].
+  PerAppRules? _appliedPerApp;
+
   /// [_settings] encoded, recomputed only when the settings themselves change.
   ///
   /// This used to be encoded twice on every read, and the read happens in the shell's
@@ -321,8 +325,18 @@ class TunnelController extends ChangeNotifier {
   /// map per row made drawing the list quadratic in the number of servers.
   Map<String, OutboundItem>? _latencyView;
   Map<String, OutboundItem> get latency => _latencyView ??= {
-    for (final item in proxyGroup?.items ?? const <OutboundItem>[]) item.tag: item,
+    for (final item in proxyGroup?.items ?? const <OutboundItem>[]) item.tag: _withFailure(item),
   };
+
+  /// The core drops a server's reading when a test of it fails, which leaves it
+  /// looking never tested. A failure remembered here is shown the way the rest of
+  /// the app already reads one -- measured, and nothing came back -- until the core
+  /// has a newer reading.
+  OutboundItem _withFailure(OutboundItem item) {
+    final since = _failedSince[item.tag];
+    if (since == null || item.testedAt >= since) return item;
+    return OutboundItem(tag: item.tag, type: item.type, delayMs: 0, testedAt: since);
+  }
 
   /// Which server is actually carrying traffic right now. Differs from [selected]
   /// after a live switch, which deliberately does not rewrite the saved profile.
@@ -330,6 +344,16 @@ class TunnelController extends ChangeNotifier {
 
   bool _testing = false;
   bool get isTesting => _testing;
+
+  /// The test the core is running for [testLatency] or [checkHealth].
+  _CoreTest? _test;
+
+  /// The round trip [testActiveLatency] is timing itself, if any.
+  Object? _activeRun;
+  Timer? _testDeadline;
+
+  /// Servers whose last test failed, with the second that test started.
+  Map<String, int> _failedSince = const {};
 
   /// A failure from the last user action (connect, import…), cleared once shown.
   /// The last thing the user asked for that failed, for the shell to say once.
@@ -389,8 +413,11 @@ class TunnelController extends ChangeNotifier {
   /// It does unless a per-app rule says otherwise, and that matters for anything the
   /// app measures for itself: a speed test run from outside the tunnel is a
   /// measurement of the plain connection wearing the tunnel's name.
+  ///
+  /// While connected, the rules the tunnel was started with: one changed since takes
+  /// effect only on reconnect.
   bool get appIsTunnelled {
-    final perApp = _settings.perApp;
+    final perApp = (_status.stage.isActive ? _appliedPerApp : null) ?? _settings.perApp;
     if (perApp.packages.isEmpty) return true;
     // Fixed at build time; there is no API to ask for it that is worth a dependency.
     const self = 'com.lupangoding.trefoil';
@@ -411,9 +438,10 @@ class TunnelController extends ChangeNotifier {
 
   /// Re-reads the totals from disk.
   ///
-  /// The service writes them at most every thirty seconds and again when the tunnel
-  /// stops, so this is called where a fresh number is worth having rather than on a
-  /// timer: at startup, when the tunnel goes down, and when the list is opened.
+  /// The service writes them every five minutes, when the tunnel stops, when the
+  /// system asks for memory back and when the app comes to the foreground, so this is
+  /// called where a fresh number is worth having rather than on a timer: at startup,
+  /// when the tunnel goes down, and when the list is opened.
   Future<void> refreshServerUsage() async {
     final usage = await ServerUsageStore.instance.load();
     if (_disposed) return;
@@ -475,7 +503,8 @@ class TunnelController extends ChangeNotifier {
           if (_data.autoCheckIp) unawaited(refreshExitIp());
         } else {
           // The core that was measuring is gone, and its answer with it.
-          _testing = false;
+          _endTest();
+          _failedSince = const {};
           // The service flushes what it has when the tunnel stops, so this is the
           // moment the totals are complete.
           unawaited(refreshServerUsage());
@@ -491,15 +520,15 @@ class TunnelController extends ChangeNotifier {
       }
     }, onError: (Object _) {});
     _groupSub = _channel.groups.listen((value) {
-      // The core republishes its groups every second while connected, changed or
-      // not. A repeat is dropped here, before it rebuilds the server list: almost
-      // every report is one. The selection is still checked, since that retry is
-      // what the reports are for when a switch did not take.
-      if (_testing || !listEquals(value, _groups)) {
+      // The bridge sends groups when they change, and again in full on resume and
+      // right before a latency test, so a repeat still turns up. It is dropped here,
+      // before it rebuilds the server list. The selection is still checked, since
+      // that retry is what the reports are for when a switch did not take.
+      if (!listEquals(value, _groups)) {
         final before = health;
         final wasActive = activeTag;
         _groups = value;
-        _testing = false;
+        _settleTest();
         _latencyView = null;
         _signal(groupsChanged);
         // Another server is another way out, and a live switch changes nothing else
@@ -512,6 +541,13 @@ class TunnelController extends ChangeNotifier {
         // does not rebuild the tree. Health is the exception: it changes rarely, and
         // when it does the whole screen has something different to say.
         if (health != before) notifyListeners();
+      } else if (_test case final test?) {
+        // A test in which every server failed and none had a reading before leaves
+        // the report as it was. A repeat is that answer: the core pushes groups only
+        // when a reading or the service changes. One can beat the reply to the
+        // request, since the core starts the test and answers at once.
+        test.repeated = true;
+        if (test.sent) _failTest();
       }
       unawaited(_alignSelection());
     }, onError: (Object _) {});
@@ -536,6 +572,7 @@ class TunnelController extends ChangeNotifier {
     _statusSub?.cancel();
     _logSub?.cancel();
     _groupSub?.cancel();
+    _testDeadline?.cancel();
     telemetry.dispose();
     localeListenable.dispose();
     themeModeListenable.dispose();
@@ -620,13 +657,16 @@ class TunnelController extends ChangeNotifier {
         _fail(const ActionError(ActionErrorKind.vpnPermission));
         return;
       }
+      final config = await settings.buildOffThread(
+        server,
+        servers: servers,
+        ruleSetPaths: _ruleSetPaths,
+        loopback: loopback,
+      );
+      // A large config is built on another isolate, long enough for a disconnect.
+      if (overtaken()) return;
       await _channel.start(
-        config: settings.build(
-          server,
-          servers: servers,
-          ruleSetPaths: _ruleSetPaths,
-          loopback: loopback,
-        ),
+        config: config,
         profileName: server.tag,
         xrayConfig: xrayConfig,
         // Passed verbatim; the core that reads it is the only thing that knows what
@@ -640,6 +680,7 @@ class TunnelController extends ChangeNotifier {
       );
       if (overtaken()) return;
       _appliedSettingsEncoded = settingsEncoded;
+      _appliedPerApp = settings.perApp;
     } on TunnelException catch (e) {
       if (!overtaken()) _fail(e);
       return;
@@ -723,6 +764,7 @@ class TunnelController extends ChangeNotifier {
     final preparing = isPreparing;
     _connecting = false;
     _appliedSettingsEncoded = null;
+    _appliedPerApp = null;
     if (preparing) notifyListeners();
     try {
       await _channel.stop();
@@ -737,16 +779,119 @@ class TunnelController extends ChangeNotifier {
 
   /// Measures every server in the selector. Only possible while connected: the
   /// measurement is made by the running core, through the tunnel's own dialer.
-  Future<void> testLatency() async {
-    if (!_status.stage.isActive || _testing) return;
+  Future<void> testLatency() => _coreTest(ConfigBuilder.proxyTag);
+
+  /// Measures the server carrying traffic, for [health]: one handshake through the
+  /// core, where [testLatency] makes one per server.
+  Future<void> checkHealth() async {
+    final tag = activeTag;
+    if (tag != null) await _coreTest(tag);
+  }
+
+  /// Asks the core to measure [target], the whole selector or one of its members,
+  /// and keeps [isTesting] up until the answer is in.
+  ///
+  /// The core answers a group test all at once, after the slowest member, and the
+  /// request itself returns at once. So the test is over when the readings change,
+  /// or when it has had all the time the core gives it.
+  Future<void> _coreTest(String target) async {
+    final group = proxyGroup;
+    if (!_status.stage.isActive || _testing || group == null) return;
+    final tags = {
+      for (final item in group.items)
+        if (target == group.tag || item.tag == target) item.tag,
+    };
+    if (tags.isEmpty) return;
+    final test = _CoreTest(
+      tags,
+      {
+        for (final item in group.items)
+          if (tags.contains(item.tag)) item.tag: (at: item.testedAt, ms: item.delayMs),
+      },
+      whole: target == group.tag,
+    );
+    _test = test;
     _testing = true;
+    _testDeadline?.cancel();
+    _testDeadline = Timer(testBudget(tags.length), () {
+      if (!_disposed && _test == test) _failTest();
+    });
     _signal(groupsChanged);
     try {
-      await _channel.urlTest();
+      await _channel.urlTest(target);
+      if (_disposed || _test != test) return;
+      test.sent = true;
+      if (test.repeated) _failTest();
     } on TunnelException catch (e) {
-      _testing = false;
-      _signal(groupsChanged);
+      if (_disposed) return;
+      if (_test == test) {
+        _endTest();
+        _signal(groupsChanged);
+      }
       _fail(e);
+    }
+  }
+
+  /// How long the core can take to test [servers] of them: ten at a time, each
+  /// given up to 15 seconds. One more round covers the report that carries the
+  /// answer, and a lone server that warms a multiplexed connection first, which
+  /// takes its time twice.
+  @visibleForTesting
+  static Duration testBudget(int servers) => Duration(seconds: 15 * ((servers + 9) ~/ 10 + 1));
+
+  /// Ends the running test once a report carries its answer.
+  ///
+  /// A reading that changed is an answer: a new one, or one that is gone, which is
+  /// how the core records a failure. Compared with the reading before rather than
+  /// with the start, which is only known to the second.
+  ///
+  /// The core writes a group test's readings in one go, so every server that had a
+  /// reading changes in the same report. Waiting for all of them keeps a late answer
+  /// to an earlier single-server test, which has no time limit in the core, from
+  /// ending this one early.
+  void _settleTest() {
+    final test = _test;
+    final group = proxyGroup;
+    if (test == null || group == null) return;
+    final now = {
+      for (final item in group.items)
+        if (test.tags.contains(item.tag)) item.tag: item,
+    };
+    bool changed(String tag) {
+      final was = test.before[tag]!;
+      final item = now[tag];
+      return item == null || item.testedAt != was.at || item.delayMs != was.ms;
+    }
+
+    final measured = test.tags.where((tag) => test.before[tag]!.at > 0).toList();
+    final answered = test.whole && measured.isNotEmpty
+        ? measured.every(changed)
+        : test.tags.any(changed);
+    if (answered) _endTest(failed: true);
+  }
+
+  /// Ends the running test with what the core has said so far, and shows it.
+  void _failTest() {
+    final before = health;
+    _endTest(failed: true);
+    _signal(groupsChanged);
+    if (health != before) notifyListeners();
+  }
+
+  /// With [failed], every server of the test without a reading newer than its start
+  /// is shown as failed. One that did answer, in a report read while the core was
+  /// still writing, is put right by the next: [_withFailure] yields to any newer
+  /// reading.
+  void _endTest({bool failed = false}) {
+    final test = _test;
+    _test = null;
+    _activeRun = null;
+    _testDeadline?.cancel();
+    _testDeadline = null;
+    _testing = false;
+    if (test != null && failed) {
+      _failedSince = {..._failedSince, for (final tag in test.tags) tag: test.since};
+      _latencyView = null;
     }
   }
 
@@ -786,22 +931,33 @@ class TunnelController extends ChangeNotifier {
 
   /// Measures the server that is actually carrying traffic, through the tunnel.
   ///
-  /// The core cannot be asked for one server: its only measurement takes a whole
-  /// group. This asks the other question instead — how long a round trip takes along
-  /// the path in use — which is what someone means by "test this one", and which
-  /// works for the servers the core cannot even include in a group, because they run
-  /// on another core and are only ever present while they are the one in use.
+  /// How long a round trip takes along the path in use is what someone means by
+  /// "test this one", and it also works for the servers the core cannot include in
+  /// a group, because they run on another core and are only ever present while they
+  /// are the one in use.
   ///
   /// Kept apart from the core's readings rather than mixed in with them: it measures
   /// the whole path rather than the outbound alone, and the two are not the same
   /// number even when they are close.
+  ///
+  /// Not when this app is left out of the tunnel: its round trip would time the
+  /// plain connection. The core then measures the server instead.
   Future<void> testActiveLatency() async {
     final tag = activeTag ?? selected?.tag;
     if (!_status.stage.isActive || tag == null || _testing) return;
+    if (!appIsTunnelled) {
+      // Only a member of the group is the core's to measure.
+      if (!(proxyGroup?.items.any((item) => item.tag == tag) ?? false)) return;
+      if (_measured.containsKey(tag)) _measured = {..._measured}..remove(tag);
+      return _coreTest(tag);
+    }
+    final run = _activeRun = Object();
     _testing = true;
     _signal(groupsChanged);
     final latency = await const SpeedTest(samples: 3).latency();
-    if (_disposed) return;
+    // A stop in the meantime has already ended it, and a new test may be running.
+    if (_disposed || _activeRun != run) return;
+    _activeRun = null;
     _testing = false;
     _measured = {..._measured};
     if (latency == null) {
@@ -830,6 +986,11 @@ class TunnelController extends ChangeNotifier {
   bool _probing = false;
   bool get isProbing => _probing;
 
+  /// Whether [probeReachability] would measure anything. Not while this app's own
+  /// traffic goes into the tunnel: the tunnel completes a handshake itself before it
+  /// dials out, so every server would come back a millisecond or two away.
+  bool get canProbeReachability => _status.stage == TunnelStage.stopped || !appIsTunnelled;
+
   /// Measures every server a TCP probe can say anything about.
   ///
   /// Works whether or not the tunnel is up, which is the whole point of it. Servers
@@ -837,7 +998,7 @@ class TunnelController extends ChangeNotifier {
   /// listening for a TCP handshake on a WireGuard port, and calling that a failure
   /// would be the measurement lying about what it measured.
   Future<void> probeReachability() async {
-    if (_probing) return;
+    if (_probing || !canProbeReachability) return;
     _probing = true;
     _signal(groupsChanged);
     final targets = <String, ({String host, int port})>{
@@ -848,7 +1009,8 @@ class TunnelController extends ChangeNotifier {
     final measured = await const Reachability().measureAll(targets);
     if (_disposed) return;
     _probing = false;
-    _reachability = measured;
+    // Dropped if the tunnel came up part way: it answered the rest itself.
+    if (canProbeReachability) _reachability = measured;
     _signal(groupsChanged);
   }
 
@@ -886,9 +1048,22 @@ class TunnelController extends ChangeNotifier {
   /// note or a password manager. It is encrypted because it carries every server's
   /// credentials and those places are rarely private.
   Future<String> exportBackup(String password) async {
-    final payload = jsonEncode(_store.encode(_data));
+    final document = _store.encode(_data);
+    final payload = _data.servers.length < ConfigBuilder.offThreadServers
+        ? jsonEncode(document)
+        : await _encodeOffThread(document);
     return _channel.encryptBackup(data: payload, password: password);
   }
+
+  // A backup of a few hundred servers runs to hundreds of kilobytes of JSON, which on
+  // the UI isolate is dropped frames. Static, so the closure carries only its input.
+  static Future<String> _encodeOffThread(Map<String, Object?> document) =>
+      Isolate.run(() => jsonEncode(document));
+
+  static Future<Object?> _decodeOffThread(String text) => Isolate.run(() => jsonDecode(text));
+
+  /// Below this, JSON is parsed inline: handing it to an isolate would cost more.
+  static const _offThreadChars = 64 * 1024;
 
   /// Replaces everything with the contents of a backup.
   ///
@@ -897,7 +1072,9 @@ class TunnelController extends ChangeNotifier {
   /// restored profile.
   Future<void> importBackup(String encoded, String password) async {
     final plaintext = await _channel.decryptBackup(data: encoded, password: password);
-    final decoded = jsonDecode(plaintext);
+    final decoded = plaintext.length < _offThreadChars
+        ? jsonDecode(plaintext)
+        : await _decodeOffThread(plaintext);
     if (decoded is! Map) throw const FormatException('Backup content is not readable');
     final restored = _store.decode(decoded.cast<String, Object?>());
 
@@ -1142,7 +1319,11 @@ class TunnelController extends ChangeNotifier {
   Future<String> generatedConfig() async {
     final server = selected;
     if (server == null) return '';
-    final raw = _settings.build(server, servers: servers, ruleSetPaths: _ruleSetPaths);
+    final raw = await _settings.buildOffThread(
+      server,
+      servers: servers,
+      ruleSetPaths: _ruleSetPaths,
+    );
     try {
       return await _channel.formatConfig(raw);
     } on TunnelException {
@@ -1222,18 +1403,22 @@ class TunnelController extends ChangeNotifier {
   bool _registeringWarp = false;
   bool get isRegisteringWarp => _registeringWarp;
 
-  /// Registers a free Cloudflare WARP account and enables it.
+  /// Turns WARP on, registering a free Cloudflare account first if there is none.
   ///
   /// Registration is a one-off network call to Cloudflare; the account is then kept
-  /// with the profile, so this is not repeated on every connect.
+  /// with the profile, so this is not repeated on every connect, nor after WARP was
+  /// only turned off.
   Future<void> enableWarp() async {
     if (_registeringWarp) return;
+    if (routing.warp != null) {
+      return updateSettings(_withRouting(routing.copyWith(warpOn: true)));
+    }
     _registeringWarp = true;
     notifyListeners();
     try {
       final account = await WarpRegistration(generateKeyPair: _channel.generateWireGuardKey)
           .register();
-      await updateSettings(_withRouting(routing.copyWith(warp: account)));
+      await updateSettings(_withRouting(routing.copyWith(warp: account, warpOn: true)));
     } catch (e) {
       _fail(ActionError(ActionErrorKind.warpRegistration, cause: ActionError.from(e)));
     } finally {
@@ -1242,7 +1427,13 @@ class TunnelController extends ChangeNotifier {
     }
   }
 
-  Future<void> disableWarp() => updateSettings(_withRouting(routing.copyWith(clearWarp: true)));
+  /// Turns WARP off and keeps the account, so turning it back on keeps its WARP+ key.
+  Future<void> disableWarp() => updateSettings(_withRouting(routing.copyWith(warpOn: false)));
+
+  /// Forgets the WARP account and its WARP+ key. The next [enableWarp] registers a
+  /// new one.
+  Future<void> deleteWarp() =>
+      updateSettings(_withRouting(routing.copyWith(clearWarp: true, warpOn: false)));
 
   /// Attaches a WARP+ licence key. Returns null on success, or why it was refused.
   ///
@@ -1388,4 +1579,26 @@ class TunnelController extends ChangeNotifier {
 /// notifier the whole widget tree listens to.
 class _Signal extends ChangeNotifier {
   void ping() => notifyListeners();
+}
+
+/// A latency test the core is running.
+class _CoreTest {
+  _CoreTest(this.tags, this.before, {required this.whole});
+
+  final Set<String> tags;
+
+  /// Each server's reading when the test started.
+  final Map<String, ({int at, int ms})> before;
+
+  /// The whole group rather than one server.
+  final bool whole;
+
+  /// The second the test started.
+  final int since = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+
+  /// Whether the core has taken the request.
+  bool sent = false;
+
+  /// Whether a report the same as the one before has come in since the request.
+  bool repeated = false;
 }

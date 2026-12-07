@@ -409,46 +409,6 @@ class _GeneralSettingsScreenState extends State<GeneralSettingsScreen> with Widg
               await TunnelScope.read(context).updateSettings(settings.copyWith(logLevel: choice));
             },
           ),
-          SettingsTile(
-            icon: Icons.link,
-            title: l10n.testUrl,
-            subtitle: settings.testUrl,
-            onTap: () async {
-              final value = await promptText(
-                context,
-                title: l10n.testUrl,
-                initial: settings.testUrl,
-                helper: l10n.testUrlBody,
-                hint: ConfigBuilder.defaultTestUrl,
-                validate: (value) {
-                  final uri = Uri.tryParse(value);
-                  return uri != null && uri.hasScheme && uri.host.isNotEmpty
-                      ? null
-                      : l10n.invalidValue;
-                },
-              );
-              if (value == null || !context.mounted) return;
-              await TunnelScope.read(context).updateSettings(settings.copyWith(testUrl: value));
-            },
-          ),
-          SettingsTile(
-            icon: Icons.timer_outlined,
-            title: l10n.testInterval,
-            subtitle: l10n.minutesValue(settings.testIntervalMinutes),
-            description: l10n.testIntervalBody,
-            onTap: () async {
-              final choice = await pickOption<int>(
-                context,
-                title: l10n.testInterval,
-                options: const [1, 3, 5, 10, 30, 60],
-                current: settings.testIntervalMinutes,
-                label: l10n.minutesValue,
-              );
-              if (choice == null || !context.mounted) return;
-              await TunnelScope.read(context)
-                  .updateSettings(settings.copyWith(testIntervalMinutes: choice));
-            },
-          ),
         ],
       ),
     );

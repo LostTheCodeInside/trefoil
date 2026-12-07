@@ -333,7 +333,8 @@ Endpoint = 203.0.113.9:51820
       final tags = outbounds.map((o) => o['tag']).toList();
       expect(tags, contains('Native'));
       expect(tags, contains(pq.tag));
-      expect(tags, contains(ConfigBuilder.autoTag));
+      final selector = outbounds.firstWhere((o) => o['tag'] == ConfigBuilder.proxyTag);
+      expect(selector['outbounds'], containsAll(['Native', pq.tag]));
     });
 
     test('returns null for links that do not need it', () {
@@ -525,24 +526,35 @@ Endpoint = 203.0.113.9:51820
     final a = ShareLink.parse('trojan://pw@a.example:443#A')!;
     final b = ShareLink.parse('trojan://pw@b.example:443#B')!;
 
-    test('a single server needs no auto group', () {
+    test('a single server is the only member', () {
       final outbounds = (const ConfigBuilder().buildMap(a, servers: [a])['outbounds'] as List)
           .cast<Map<String, Object?>>();
-      expect(outbounds.any((o) => o['tag'] == ConfigBuilder.autoTag), isFalse);
       final selector = outbounds.firstWhere((o) => o['tag'] == ConfigBuilder.proxyTag);
       expect(selector['outbounds'], ['A']);
     });
 
-    test('several servers get a urltest group listed first', () {
+    // A urltest group tests every member as the core starts, so each connect would
+    // probe every server; the app never selects it, so it is left out.
+    test('several servers sit in the selector with no urltest group', () {
       final outbounds = (const ConfigBuilder().buildMap(a, servers: [a, b])['outbounds'] as List)
           .cast<Map<String, Object?>>();
       final selector = outbounds.firstWhere((o) => o['tag'] == ConfigBuilder.proxyTag);
-      expect(selector['outbounds'], [ConfigBuilder.autoTag, 'A', 'B']);
+      expect(selector['outbounds'], ['A', 'B']);
+      expect(outbounds.any((o) => o['type'] == 'urltest'), isFalse);
+      expect(outbounds.any((o) => o['tag'] == ConfigBuilder.autoTag), isFalse);
+    });
 
-      final auto = outbounds.firstWhere((o) => o['tag'] == ConfigBuilder.autoTag);
-      expect(auto['type'], 'urltest');
-      expect(auto['outbounds'], ['A', 'B']);
-      expect(auto['url'], ConfigBuilder.defaultTestUrl);
+    test('a long list is built off the UI thread into the same config', () async {
+      final servers = [
+        for (var i = 0; i < ConfigBuilder.offThreadServers; i++)
+          ShareLink.parse('trojan://pw@s$i.example:443#S$i')!,
+      ];
+      const builder = ConfigBuilder();
+      expect(
+        await builder.buildOffThread(servers.first, servers: servers),
+        builder.build(servers.first, servers: servers),
+      );
+      expect(await builder.buildOffThread(a, servers: [a, b]), builder.build(a, servers: [a, b]));
     });
 
     test('switching servers does not interrupt connections in flight', () {

@@ -38,8 +38,12 @@ class ConnectionResetter(private val context: Context) : CommandClientHandler {
 
     private var receiver: BroadcastReceiver? = null
 
+    /** Set once the service is destroyed: a receiver registered after that would leak. */
+    private var closed = false
+
+    @Synchronized
     fun start() {
-        if (receiver != null) return
+        if (closed || receiver != null) return
         // Screen-on is the closest thing to "the device woke up" that an app can
         // observe without holding a wake lock of its own.
         val filter = IntentFilter(Intent.ACTION_SCREEN_ON)
@@ -53,11 +57,26 @@ class ConnectionResetter(private val context: Context) : CommandClientHandler {
     }
 
     fun stop() {
-        receiver?.let { runCatching { context.unregisterReceiver(it) } }
-        receiver = null
+        unregister()
         // Whatever is still waiting on a core that is going away.
         val waiting = open.getAndSet(null) ?: return
         scope.launch { runCatching { waiting.disconnect() } }
+    }
+
+    /**
+     * For the service's onDestroy, which hands [stop] to another thread: a receiver
+     * still registered on the service once onDestroy returns is reported as leaked.
+     */
+    @Synchronized
+    fun close() {
+        closed = true
+        unregister()
+    }
+
+    @Synchronized
+    private fun unregister() {
+        receiver?.let { runCatching { context.unregisterReceiver(it) } }
+        receiver = null
     }
 
     /** Called by the network monitor when the underlying link changes. */

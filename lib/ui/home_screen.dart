@@ -300,13 +300,13 @@ String formatUptime(Duration since) {
 
 /// Says so when the tunnel is up and carrying nothing.
 ///
-/// Also the thing that asks. The core measures each server on its own schedule, but
-/// only every few minutes and only when there is more than one server to compare —
-/// which leaves the moment that matters most, the seconds right after connecting,
-/// unmeasured. So this asks once shortly after the tunnel comes up and then keeps
-/// asking, but only while someone is actually looking at this screen: a tunnel is
-/// expected to run for hours in the background, and a warning nobody can see is not
-/// worth a request a minute for all of them.
+/// Also the thing that asks. The core measures nothing on its own, which would leave
+/// the moment that matters most, the seconds right after connecting, unmeasured. So
+/// this asks once shortly after the tunnel comes up and then keeps asking, but only
+/// while someone is actually looking at this screen: a tunnel is expected to run for
+/// hours in the background, and a warning nobody can see is not worth a request a
+/// minute for all of them. Only the server in use is measured, one handshake, rather
+/// than every server in the list.
 class _Health extends StatefulWidget {
   const _Health({required this.connected});
 
@@ -351,9 +351,10 @@ class _HealthState extends State<_Health> {
   }
 
   void _measure() {
-    if (!mounted) return;
+    // Not while another tab is showing: this screen stays mounted under it.
+    if (!mounted || !TickerMode.getValuesNotifier(context).value.enabled) return;
     // Declines by itself when the tunnel is down or a test is already running.
-    TunnelScope.read(context).testLatency();
+    TunnelScope.read(context).checkHealth();
   }
 
   void _stop() {
