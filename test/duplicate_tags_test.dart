@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -28,6 +29,9 @@ class _Channel extends TunnelChannel {
   Stream<TrafficSplit> get trafficSplit => _traffic.stream;
   @override
   Future<TunnelStatus> currentStatus() async => TunnelStatus.disconnected;
+
+  @override
+  Future<String> decryptBackup({required String data, required String password}) async => data;
 
   Future<void> close() async {
     await _status.close();
@@ -102,10 +106,15 @@ void main() {
     late _Channel channel;
     late TunnelController controller;
     var body = '';
+    String? failingPath;
 
     setUp(() async {
+      failingPath = null;
       http = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       http.listen((request) {
+        if (request.uri.path == failingPath) {
+          request.response.statusCode = HttpStatus.serviceUnavailable;
+        }
         request.response
           ..write(body)
           ..close();
@@ -131,6 +140,33 @@ void main() {
     });
 
     String url(String path) => 'http://127.0.0.1:${http.port}/$path';
+
+    test('a partial refresh keeps the reminder until every subscription succeeds', () async {
+      final store = ProfileStore(directory: dir);
+      final legacy = ProfileData(
+        settings: ConfigBuilder(routing: const RoutingSettings()),
+        servers: [
+          for (final id in ['a', 'b']) _ss(id).copyWith(subscriptionId: id),
+        ],
+        subscriptions: [
+          for (final id in ['a', 'b']) Subscription(id: id, name: id, url: url(id)),
+        ],
+      );
+      final backup = store.encode(legacy)..['version'] = 1;
+      await controller.importBackup(jsonEncode(backup), '');
+      failingPath = '/a';
+      await controller.refreshAllSubscriptions();
+      expect(controller.needsReimport, isTrue);
+      expect((await store.load()).needsReimport, isTrue);
+      expect(controller.subscriptions.first.updatedAt, isNull);
+      expect(controller.subscriptions.last.updatedAt, isNotNull);
+
+      failingPath = null;
+      await controller.refreshAllSubscriptions();
+      expect(controller.needsReimport, isFalse);
+      expect((await store.load()).needsReimport, isFalse);
+      expect(controller.servers.map((s) => s.tag).toSet(), hasLength(4));
+    });
 
     test('two subscriptions listing the same servers keep apart through a refresh', () async {
       await controller.importSubscription(name: 'one', url: url('a'));

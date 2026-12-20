@@ -22,6 +22,18 @@ void main() {
   Outbound server(String tag) =>
       ShareLink.parse('ss://YWVzLTI1Ni1nY206cGFzcw==@1.2.3.4:8388#$tag')!;
 
+  test('a legacy reimport reminder survives migration and edits until dismissed', () async {
+    final legacy = store.encode(ProfileData(servers: [server('old')]))..['version'] = 1;
+    await File('${dir.path}/profiles.json').writeAsString(jsonEncode(legacy));
+    final loaded = await store.load();
+    expect(loaded.needsReimport, isTrue);
+    await store.save(loaded.copyWith(localeCode: 'id'));
+    final updated = await store.load();
+    expect(updated.needsReimport, isTrue);
+    await store.save(updated.copyWith(needsReimport: false));
+    expect((await store.load()).needsReimport, isFalse);
+  });
+
   test('a chosen language survives a save and load', () async {
     // save() used to re-implement encode() and had drifted from it: it never wrote
     // localeCode, so picking a language stuck until the app was next launched and

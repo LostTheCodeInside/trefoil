@@ -4,6 +4,13 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- A failed backup restore leaves the original profile and settings in place.
+- Restoring a backup applies the crash logging preference immediately.
+- The reimport reminder stays visible across restarts if a subscription fails to
+  refresh. A successful refresh of all subscriptions or dismissal clears it.
+
 ### Security
 
 - Updated `github.com/klauspost/compress` to 1.20.2 to fix a panic when decoding

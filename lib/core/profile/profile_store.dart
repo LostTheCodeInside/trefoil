@@ -301,6 +301,7 @@ class ProfileStore {
     'servers': data.servers.map((e) => e.toStorage()).toList(),
     'subscriptions': data.subscriptions.map((e) => e.toJson()).toList(),
     'selectedTag': data.selectedTag,
+    if (data.needsReimport) 'needsReimport': true,
     'settings': data.settings?.toJson(),
     'localeCode': data.localeCode,
     'themeMode': data.themeModeName,
@@ -345,7 +346,9 @@ class ProfileStore {
       ),
       subscriptions: each('subscriptions', Subscription.fromJson),
       selectedTag: attempt(() => map['selectedTag'] as String?),
-      needsReimport: version < 2 && servers.isNotEmpty,
+      needsReimport:
+          servers.isNotEmpty &&
+          (version < 2 || attempt(() => map['needsReimport'] as bool?) == true),
       settings: attempt(
         () => map['settings'] == null
             ? null
@@ -399,10 +402,8 @@ class ProfileStore {
     }
     if (data.damaged) {
       await _setAside(file);
-    } else if (version < _schemaVersion && !data.needsReimport) {
-      // Written back now, so the upgrade is done once rather than on every launch
-      // until something else happens to save. Not for a profile that still has to be
-      // imported again: the old version is what says so.
+    } else if (version < _schemaVersion) {
+      // The reimport reminder now survives the upgrade independently of the version.
       save(data).ignore();
     }
     return data;

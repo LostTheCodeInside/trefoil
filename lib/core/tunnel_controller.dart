@@ -1061,6 +1061,9 @@ class TunnelController extends ChangeNotifier {
   /// Below this, JSON is parsed inline: handing it to an isolate would cost more.
   static const _offThreadChars = 64 * 1024;
 
+  Future<void>? _restoreWrite;
+  int _profileGeneration = 0;
+
   /// Replaces everything with the contents of a backup.
   ///
   /// All-or-nothing: the document is decrypted and parsed in full before anything
@@ -1074,14 +1077,30 @@ class TunnelController extends ChangeNotifier {
     if (decoded is! Map) throw const FormatException('Backup content is not readable');
     final restored = _store.decode(decoded.cast<String, Object?>());
 
-    _settings = (restored.settings ?? ConfigBuilder(routing: RoutingSettings.defaults))
+    final settings = (restored.settings ?? ConfigBuilder(routing: RoutingSettings.defaults))
         .withProxyCredentials();
-    _data = restored.copyWith(settings: _settings);
-    _settingsEncoded = jsonEncode(_settings.toJson());
+    final next = restored.copyWith(settings: settings);
+    final encodedSettings = jsonEncode(settings.toJson());
+
+    // Publish only after the atomic rename. A failed write must leave every
+    // subsequent edit based on the original profile.
+    if (_restoreWrite != null) throw StateError('A restore is already in progress');
+    final write = _store.save(next);
+    _restoreWrite = write;
+    try {
+      await write;
+    } finally {
+      _restoreWrite = null;
+    }
+    if (_disposed) return;
+    _profileGeneration++;
+    _data = next;
+    _settings = settings;
+    _settingsEncoded = encodedSettings;
+    _applyCrashReports();
     final code = restored.localeCode;
     localeListenable.value = code == null ? null : Locale(code);
     themeModeListenable.value = _themeModeOf(restored.themeModeName);
-    await _store.save(_data);
     notifyListeners();
     unawaited(refreshRuleSets());
   }
@@ -1195,7 +1214,9 @@ class TunnelController extends ChangeNotifier {
   /// them about. The existing servers keep working.
   Future<void> _autoRefreshSubscriptions() async {
     final now = DateTime.now();
+    final generation = _profileGeneration;
     for (final subscription in [..._data.subscriptions]) {
+      if (generation != _profileGeneration) return;
       final updatedAt = subscription.updatedAt;
       if (updatedAt != null && now.difference(updatedAt) < _subscriptionMaxAge) continue;
       try {
@@ -1212,21 +1233,22 @@ class TunnelController extends ChangeNotifier {
   /// Refreshes and reports the failure to the user. For a refresh the user asked for.
   Future<bool> refreshSubscription(Subscription subscription) async {
     try {
-      await _refresh(subscription);
-      return true;
+      return await _refresh(subscription);
     } catch (e) {
       _fail(e);
       return false;
     }
   }
 
-  /// Refreshes, and throws if it cannot.
-  Future<void> _refresh(Subscription subscription) async {
+  /// A refresh succeeds only when the new servers have also been saved.
+  Future<bool> _refresh(Subscription subscription) async {
+    final generation = _profileGeneration;
     final result = await SubscriptionFetcher(allowInsecure: _data.insecureDownloads)
         .fetch(subscription.url, subscriptionId: subscription.id);
     // Removed while it was being fetched. Its servers would come back belonging to a
     // subscription that no longer exists, with nothing left to remove them by.
-    if (!_data.subscriptions.any((s) => s.id == subscription.id)) return;
+    if (generation != _profileGeneration) return false;
+    if (!_data.subscriptions.any((s) => s.id == subscription.id)) return false;
     // Replace this subscription's servers wholesale; a refresh is authoritative.
     final kept = _data.servers.where((s) => s.subscriptionId != subscription.id).toList();
     _data = _data.copyWith(
@@ -1246,7 +1268,7 @@ class TunnelController extends ChangeNotifier {
           )
           .toList(),
     );
-    await _persist();
+    return _persist();
   }
 
   Future<void> removeSubscription(Subscription subscription) async {
@@ -1260,18 +1282,26 @@ class TunnelController extends ChangeNotifier {
   /// Re-fetches every subscription, which is what repopulates the share links that
   /// older profiles never stored.
   Future<void> refreshAllSubscriptions() async {
-    for (final subscription in [..._data.subscriptions]) {
-      await refreshSubscription(subscription);
+    final generation = _profileGeneration;
+    final pending = [..._data.subscriptions];
+    var complete = pending.isNotEmpty;
+    for (final subscription in pending) {
+      if (!await refreshSubscription(subscription)) complete = false;
+      if (generation != _profileGeneration) return;
     }
-    _data = _data.copyWith(needsReimport: false);
-    await _persist();
+    if (complete && _data.needsReimport) await dismissReimportNotice();
   }
 
   /// Dismisses the stale-profile notice without refreshing, for users who have no
   /// subscriptions to refresh.
   Future<void> dismissReimportNotice() async {
+    if (!_data.needsReimport) return;
+    final generation = _profileGeneration;
     _data = _data.copyWith(needsReimport: false);
-    await _persist();
+    if (!await _persist() && !_disposed && generation == _profileGeneration) {
+      _data = _data.copyWith(needsReimport: true);
+      notifyListeners();
+    }
   }
 
   /// Removes a server and reports where it was, so [restoreServer] can put it back.
@@ -1550,12 +1580,25 @@ class TunnelController extends ChangeNotifier {
     await _persist();
   }
 
-  Future<void> _persist() async {
+  Future<bool> _persist() async {
     notifyListeners();
+    // A background edit can finish while the backup is being written. Never
+    // queue the old profile behind a successful restore.
+    final restoring = _restoreWrite;
+    if (restoring != null) {
+      try {
+        await restoring;
+        return false;
+      } catch (_) {
+        // The original profile is still current. Save the edit normally.
+      }
+    }
     try {
       await _store.save(_data);
+      return true;
     } catch (e) {
       _fail(ActionError(ActionErrorKind.saveFailed, cause: ActionError.from(e)));
+      return false;
     }
   }
 
