@@ -802,14 +802,10 @@ class TunnelController extends ChangeNotifier {
         if (target == group.tag || item.tag == target) item.tag,
     };
     if (tags.isEmpty) return;
-    final test = _CoreTest(
-      tags,
-      {
-        for (final item in group.items)
-          if (tags.contains(item.tag)) item.tag: (at: item.testedAt, ms: item.delayMs),
-      },
-      whole: target == group.tag,
-    );
+    final test = _CoreTest(tags, {
+      for (final item in group.items)
+        if (tags.contains(item.tag)) item.tag: (at: item.testedAt, ms: item.delayMs),
+    }, whole: target == group.tag);
     _test = test;
     _testing = true;
     _testDeadline?.cancel();

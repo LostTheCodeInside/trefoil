@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented here.
 
+## [Unreleased]
+
+### Security
+
+- Updated `github.com/klauspost/compress` to 1.20.2 to fix a panic when decoding
+  two-block Zstandard frames (GHSA-fpmh-frq8-7rj8).
+
+### Maintenance
+
+- Formatted the tunnel controller and three tests with the Dart formatter used in CI.
+
 ## [1.0.4] - 2026-12-07
 
 ### Connection

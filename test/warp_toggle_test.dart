@@ -54,7 +54,10 @@ void main() {
   setUp(() async {
     dir = Directory.systemTemp.createTempSync('trefoil-warp');
     channel = _Channel();
-    controller = TunnelController(channel: channel, store: ProfileStore(directory: dir));
+    controller = TunnelController(
+      channel: channel,
+      store: ProfileStore(directory: dir),
+    );
     await controller.init();
     await controller.updateSettings(
       controller.settings.copyWith(routing: RoutingSettings(warp: account)),
@@ -72,7 +75,10 @@ void main() {
     expect(controller.routing.warp?.licensed, isTrue);
 
     // And it is still there after the profile is read back.
-    final reread = TunnelController(channel: channel, store: ProfileStore(directory: dir));
+    final reread = TunnelController(
+      channel: channel,
+      store: ProfileStore(directory: dir),
+    );
     addTearDown(reread.dispose);
     await reread.init();
     expect(reread.routing.hasWarp, isFalse);

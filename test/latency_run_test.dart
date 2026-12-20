@@ -91,7 +91,10 @@ void main() {
     addTearDown(() => dir.deleteSync(recursive: true));
     channel = _Channel();
     addTearDown(channel.close);
-    controller = TunnelController(channel: channel, store: ProfileStore(directory: dir));
+    controller = TunnelController(
+      channel: channel,
+      store: ProfileStore(directory: dir),
+    );
     addTearDown(controller.dispose);
     await tester.runAsync(controller.init);
     channel.tick(connected);
