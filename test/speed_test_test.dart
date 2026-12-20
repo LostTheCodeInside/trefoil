@@ -74,8 +74,11 @@ void main() {
       });
 
       expect(await testing(samples: 1).latency(), isNull);
-      expect(await testing(samples: 3).latency(), isNotNull,
-          reason: 'one right answer among wrong ones is still a reading');
+      expect(
+        await testing(samples: 3).latency(),
+        isNotNull,
+        reason: 'one right answer among wrong ones is still a reading',
+      );
     });
 
     test('is null rather than zero when nothing answers', () async {
