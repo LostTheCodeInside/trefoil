@@ -26,7 +26,7 @@ void main() {
     await tester.pump();
 
     expect(controller.servers, isEmpty);
-    await tester.tap(find.byType(InkWell).first);
+    await tester.tap(find.byIcon(Icons.power_settings_new_rounded));
     // Long enough for the snackbar to finish sliding in; tapping mid-animation
     // lands outside the action's hit box.
     await tester.pump();

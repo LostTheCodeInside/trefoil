@@ -69,10 +69,54 @@ void main() {
     base: server.url(''),
   );
 
+  /// The start of a real rule set: `SRS`, version 3, then (here) filler.
+  final ruleSet = [0x53, 0x52, 0x53, 3, ...List.filled(60, 7)];
+
   Future<void> ok(HttpRequest request) async {
-    request.response.add(List.filled(64, 7));
+    request.response.add(ruleSet);
     await request.response.close();
   }
+
+  test('a 200 that is not a rule set is refused and keeps the old copy', () async {
+    server.script[pathFor('a')] = ok;
+    await ensure([preset('a')]);
+
+    // A captive portal, a block page, or a mirror's front page for every path.
+    for (final body in [
+      '<!doctype html><title>Sign in to the Wi-Fi</title>'.codeUnits,
+      [0x53, 0x52, 0x53, RuleSetStore.maxVersion + 1, 0, 0],
+      [0x53, 0x52],
+    ]) {
+      server.script[pathFor('a')] = (request) async {
+        request.response.add(body);
+        await request.response.close();
+      };
+      final failed = await ensure([preset('a')], force: true);
+      expect(failed, isEmpty, reason: 'the old copy is still good');
+      expect((await store.fileFor(preset('a'))).readAsBytesSync(), ruleSet);
+    }
+
+    // And with no old copy, it is reported rather than handed to sing-box.
+    server.script[pathFor('b')] = server.script[pathFor('a')]!;
+    final failed = await ensure([preset('b')]);
+    expect(failed.map((e) => e.id), ['b']);
+  });
+
+  test('a cached file that is not a rule set is fetched again, not kept for a week', () async {
+    final target = await store.fileFor(preset('a'));
+    target.writeAsStringSync('<html>blocked</html>');
+    server.script[pathFor('a')] = ok;
+
+    final failed = await ensure([preset('a')]);
+    expect(failed, isEmpty);
+    expect(target.readAsBytesSync(), ruleSet);
+
+    // Unreachable as well: then it is gone and reported, not left for sing-box.
+    target.writeAsStringSync('<html>blocked</html>');
+    server.script.remove(pathFor('a'));
+    expect((await ensure([preset('a')])).map((e) => e.id), ['a']);
+    expect(target.existsSync(), isFalse);
+  });
 
   test('downloads what is missing and reports nothing failed', () async {
     server.script[pathFor('a')] = ok;
@@ -146,7 +190,7 @@ void main() {
         peak = peak > inFlight ? peak : inFlight;
         await gate.future;
         inFlight--;
-        request.response.add(List.filled(8, 1));
+        request.response.add(ruleSet);
         await request.response.close();
       };
     }

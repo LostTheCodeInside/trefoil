@@ -56,7 +56,7 @@ void main() {
     updatedAt: DateTime.now(),
   );
 
-  Future<void> mount(WidgetTester tester, ProfileData profile) async {
+  Future<_Channel> mount(WidgetTester tester, ProfileData profile) async {
     final dir = Directory.systemTemp.createTempSync('trefoil-groups');
     addTearDown(() => dir.deleteSync(recursive: true));
     final channel = _Channel();
@@ -82,6 +82,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    return channel;
   }
 
   double top(WidgetTester tester, String text) => tester.getTopLeft(find.text(text)).dy;
@@ -147,6 +148,51 @@ void main() {
     );
 
     expectInOrder(tester, ['Added manually', 'Orphan', 'Provider A', 'Sub A one']);
+  });
+
+  testWidgets('a short list can be searched and cleared without losing a server', (tester) async {
+    await mount(tester, ProfileData(servers: [server('Jakarta'), server('Tokyo')]));
+    await tester.enterText(find.byType(TextField), '  ToKyO ');
+    await tester.pump();
+    expect(find.text('Jakarta'), findsNothing);
+    expect(find.text('Tokyo'), findsOneWidget);
+    await tester.tap(find.byTooltip('Clear'));
+    await tester.pumpAndSettle();
+    expect(find.text('Jakarta'), findsOneWidget);
+    expect(find.text('Tokyo'), findsOneWidget);
+    expect(find.byTooltip('Clear'), findsNothing);
+  });
+
+  testWidgets('only the live proxy has the active badge, even with a different selection', (
+    tester,
+  ) async {
+    final channel = await mount(
+      tester,
+      ProfileData(servers: [server('Jakarta'), server('Tokyo')], selectedTag: 'Jakarta'),
+    );
+    expect(find.text('Active'), findsNothing);
+    channel._status.add(const TunnelStatus(stage: TunnelStage.started, mode: 'Rule'));
+    channel._groups.add([
+      OutboundGroup(
+        tag: 'proxy',
+        type: 'selector',
+        selected: 'Tokyo',
+        selectable: true,
+        items: [
+          for (final name in ['Jakarta', 'Tokyo'])
+            OutboundItem(tag: name, type: 'vless', delayMs: 55, testedAt: 1),
+        ],
+      ),
+    ]);
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: find.widgetWithText(ListTile, 'Tokyo'), matching: find.text('Active')),
+      findsOneWidget,
+    );
+    expect(tester.widget<ListTile>(find.widgetWithText(ListTile, 'Jakarta')).selected, isTrue);
+    channel._status.add(const TunnelStatus(stage: TunnelStage.started, mode: 'Direct'));
+    await tester.pumpAndSettle();
+    expect(find.text('Active'), findsNothing);
   });
 
   testWidgets('a search leaves out groups with nothing matching', (tester) async {

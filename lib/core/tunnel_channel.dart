@@ -274,6 +274,9 @@ class TunnelChannel {
   /// Opens Android's VPN settings. False when even the fallback would not open.
   Future<bool> openVpnSettings() async => await _invoke<bool>('openVpnSettings') ?? false;
 
+  /// Opens a web or Telegram link outside the app. False when nothing could.
+  Future<bool> openLink(String url) async => await _invoke<bool>('openLink', url) ?? false;
+
   Future<bool> autoStart() async => await _invoke<bool>('autoStart') ?? false;
 
   Future<void> setAutoStart(bool enabled) => _invoke<void>('setAutoStart', enabled);

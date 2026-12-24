@@ -42,6 +42,22 @@ void main() {
     expect((await store.load()).localeCode, 'id');
   });
 
+  test('every palette survives edits independently of light and dark mode', () async {
+    for (final palette in AppPalette.values) {
+      final profile = ProfileData(palette: palette).copyWith(themeModeName: 'dark');
+      await store.save(profile);
+      final loaded = await store.load();
+      expect(loaded.palette, palette);
+      expect(loaded.themeModeName, 'dark');
+    }
+  });
+
+  test('older and unknown palettes follow the device', () {
+    final legacy = store.encode(const ProfileData())..remove('palette');
+    expect(store.decode(legacy).palette, AppPalette.system);
+    expect(store.decode(legacy..['palette'] = 'unknown').palette, AppPalette.system);
+  });
+
   test('going back to the system language is persisted too', () async {
     await store.save(const ProfileData(localeCode: 'id'));
     await store.save(const ProfileData());

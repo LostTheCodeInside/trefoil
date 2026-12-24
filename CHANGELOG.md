@@ -2,6 +2,79 @@
 
 All notable changes to this project are documented here.
 
+## [Unreleased]
+
+### Appearance
+
+- Choose Indigo, Ocean, Mint, Amber or Rose under Settings → General → Color
+  palette, or Device colors on Android 12 and later. The selection applies
+  immediately across the app and is saved with the profile.
+
+### Servers
+
+- Keep search, sorting and the add button above the list, with a clear button
+  for searches and a direct import action when the list is empty.
+- Group rows by source, distinguish the live proxy from the saved selection,
+  and show latency bars beside server names to leave more room for addresses.
+- On a long list, the server in use is also shown at the top.
+- Long server lists stay smoother while latency results come in.
+- Rename a server, or edit its settings as JSON, from its menu. Hysteria2
+  servers can turn off the Chrome-like handshake for certificates it does not
+  support.
+- Subscriptions show the provider's name, notice and support link when the
+  provider sends them. A device ID can be sent for providers that limit
+  devices; it is off by default and random for each subscription.
+- More links and subscriptions import correctly: sing-box JSON subscriptions
+  with all their servers, Clash WireGuard and AmneziaWG proxies, WebSocket
+  early data, QUIC, ECH, mKCP and Xray masks, "true" as well as "1" for
+  insecure flags, and WireGuard reserved bytes.
+- TLS fragment now also splits the handshake for TLS servers outside Xray.
+
+### Home
+
+- Switch servers and routing modes from Home. While connected, expand the live
+  speed graph for the last minute of traffic, session totals and the proxy/direct
+  split when available.
+- When a connection stops carrying traffic, Home offers Reconnect and Switch server.
+- When connecting fails, Home says so in plain words and offers Switch server,
+  Logs and Copy. Screen readers announce it.
+- On first run, Home offers "Paste link" to add a server or subscription from
+  the clipboard.
+- Show approximate origin and exit countries on a bundled map in eight languages.
+  Cloudflare lookups before and after connecting require explicit permission,
+  which can also be given or withdrawn under Settings → General. The origin is
+  looked up at most every half hour, and never blocks a connection.
+
+### Security
+
+- Other apps on the phone can no longer use an AmneziaWG connection without the
+  proxy login.
+- Restoring a backup no longer turns on settings that weaken protection, such as
+  skipping certificate checks or sharing the proxy on the local network.
+- Turning off certificate checks or sharing the proxy on the local network now
+  asks first. Clearing the crash log asks too, and buttons that replace or
+  remove something are shown in red.
+
+### Fixed
+
+- A blocked rule list download, a server named "proxy" or "direct", or a routing
+  rule the core cannot read no longer stops the connection from starting. Such
+  rules are marked as not applied.
+- AmneziaWG carries traffic sooner after a reconnect.
+- The speed test no longer counts an error page as download speed.
+- Less background work while the speed meter is shown.
+- In Direct mode, and for sites your rules send direct, names are now looked up
+  without the proxy. Direct mode keeps working when the proxy is down, and local
+  sites get local addresses.
+- A rule list that could not be downloaded is tried again once connected, and
+  the app asks for a reconnect when it arrives.
+- After a subscription refresh changes a server's settings, the app asks for a
+  reconnect instead of switching to the old ones.
+- Subscriptions refresh on their own while the app is running, as often as the
+  provider asks, or every 12 hours.
+- WireGuard and AmneziaWG servers that are not in use no longer send keepalives,
+  which saves battery.
+
 ## [1.0.5] - 2026-12-20
 
 ### Fixed

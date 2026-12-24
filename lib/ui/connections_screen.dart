@@ -6,6 +6,7 @@ import '../l10n/app_localizations.dart';
 import 'app_icon.dart';
 import 'app_shell.dart';
 import 'error_text.dart';
+import 'confirm.dart';
 
 /// What the tunnel is carrying right now, and through which outbound.
 ///
@@ -43,24 +44,13 @@ class _ConnectionsScreenState extends State<ConnectionsScreen> {
   /// what it ends cannot be given back.
   Future<void> _closeAll() async {
     final l10n = AppLocalizations.of(context);
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(l10n.connectionsCloseAllTitle),
-        content: Text(l10n.connectionsCloseAllBody),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: Text(l10n.actionCancel),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: Text(l10n.connectionsCloseAll),
-          ),
-        ],
-      ),
+    final confirmed = await confirmRisk(
+      context,
+      title: l10n.connectionsCloseAllTitle,
+      body: l10n.connectionsCloseAllBody,
+      action: l10n.connectionsCloseAll,
     );
-    if (!(confirmed ?? false) || !mounted) return;
+    if (!confirmed || !mounted) return;
     await _tell(TunnelChannel.instance.closeConnections(), l10n.connectionsClosed);
   }
 

@@ -91,8 +91,6 @@ func TestParseConf(t *testing.T) {
 		"max_handshake_attempts=19-27",
 		// on/off is not something strconv.ParseBool accepts.
 		"random_trailers=true", "disable_cookies=true",
-		"endpoint=192.0.2.1:51820",
-		"persistent_keepalive_interval=25",
 		"allowed_ip=0.0.0.0/0", "allowed_ip=::/0",
 	} {
 		if !strings.Contains(settings.uapi, want) {
@@ -113,9 +111,44 @@ func TestParseConf(t *testing.T) {
 		}
 	}
 
-	// The public key belongs to the peer, so everything after it is the peer's.
-	if strings.Index(settings.uapi, "public_key=") > strings.Index(settings.uapi, "endpoint=") {
-		t.Error("endpoint appears before public_key, so it would attach to no peer")
+	// Where the peer is and how often to ping it wait until the sockets are protected:
+	// with either one in place the device sends to the peer the moment it is up.
+	for _, early := range []string{"endpoint=", "persistent_keepalive_interval="} {
+		if strings.Contains(settings.uapi, early) {
+			t.Errorf("uapi already carries %q, so the device sends before protect()", early)
+		}
+	}
+	update := settings.peerUpdate(settings.endpoint)
+	for _, want := range []string{
+		"update_only=true", "endpoint=192.0.2.1:51820", "persistent_keepalive_interval=25",
+	} {
+		if !strings.Contains(update, want) {
+			t.Errorf("peer update is missing %q\n---\n%s", want, update)
+		}
+	}
+	// The public key names the peer, so it has to come first.
+	if !strings.HasPrefix(update, "public_key="+settings.peerKey+"\n") {
+		t.Errorf("peer update does not start with the peer's key\n---\n%s", update)
+	}
+}
+
+func TestParseConfKeepalive(t *testing.T) {
+	for value, want := range map[string]string{
+		"25": "25", "20-30": "20-30", "0": "", "off": "", "Off": "",
+	} {
+		conf := strings.Replace(sample, "PersistentKeepalive = 25", "PersistentKeepalive = "+value, 1)
+		settings, err := parseConf(conf)
+		if err != nil {
+			t.Errorf("%q: %v", value, err)
+			continue
+		}
+		if settings.keepalive != want {
+			t.Errorf("%q: keepalive = %q, want %q", value, settings.keepalive, want)
+		}
+	}
+	conf := strings.Replace(sample, "PersistentKeepalive = 25", "PersistentKeepalive = soon", 1)
+	if _, err := parseConf(conf); err == nil {
+		t.Error("a keepalive that is not a number was accepted")
 	}
 }
 

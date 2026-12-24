@@ -4,6 +4,7 @@ import 'clash_config.dart';
 import 'outbound.dart';
 import 'server_check.dart';
 import 'wireguard_config.dart';
+import 'xray_config.dart';
 
 /// Parses proxy share links into sing-box outbounds.
 ///
@@ -55,6 +56,11 @@ class ShareLink {
     // Base64 first: a provider that encodes the body encodes it whichever format is
     // inside, so a Clash document can arrive wrapped too.
     final decoded = _looksBase64(body) ? _decodeBase64(body) ?? body : body;
+    if (decoded.trimLeft().startsWith('{')) {
+      if (CustomOutbound.parseAll(decoded) case final servers?) {
+        return _withUniqueTags(servers, subscriptionId);
+      }
+    }
     if (ClashConfig.looksLikeClash(decoded)) {
       return _withUniqueTags(ClashConfig.parse(decoded), subscriptionId);
     }
@@ -121,7 +127,8 @@ class ShareLink {
             : (str('host').isNotEmpty ? str('host') : server),
         alpn: str('alpn'),
         fingerprint: str('fp'),
-        insecure: str('allowInsecure') == '1' || str('allowInsecure') == 'true',
+        insecure: _yes(str('allowInsecure')) || _yes(str('insecure')),
+        ech: str('ech'),
       );
     }
     return Outbound(
@@ -168,7 +175,9 @@ class ShareLink {
         serverName: q['sni'] ?? q['host'] ?? uri.host,
         alpn: q['alpn'] ?? '',
         fingerprint: q['fp'] ?? '',
-        insecure: q['allowInsecure'] == '1',
+        insecure: _yes(q['allowInsecure']) || _yes(q['insecure']),
+        // REALITY carries its own camouflage, and sing-box refuses ECH beside it.
+        ech: security == 'tls' ? q['ech'] ?? '' : '',
       );
       if (security == 'reality') {
         final fingerprint = ServerCheck.fingerprint(q['fp'] ?? '');
@@ -213,7 +222,8 @@ class ShareLink {
         serverName: q['sni'] ?? q['peer'] ?? uri.host,
         alpn: q['alpn'] ?? '',
         fingerprint: q['fp'] ?? '',
-        insecure: q['allowInsecure'] == '1',
+        insecure: _yes(q['allowInsecure']) || _yes(q['insecure']),
+        ech: q['ech'] ?? '',
       ),
     };
     final transport = _transport(
@@ -336,7 +346,7 @@ class ShareLink {
           serverName: q['sni'] ?? uri.host,
           alpn: q['alpn'] ?? '',
           fingerprint: '',
-          insecure: q['insecure'] == '1',
+          insecure: _yes(q['insecure']) || _yes(q['allowInsecure']),
         ),
       },
     );
@@ -384,13 +394,18 @@ class ShareLink {
         if ((q['congestion_control'] ?? '').isNotEmpty)
           'congestion_control': q['congestion_control'],
         if ((q['udp_relay_mode'] ?? '').isNotEmpty) 'udp_relay_mode': q['udp_relay_mode'],
-        'tls': _tls(
-          enabled: true,
-          serverName: q['sni'] ?? uri.host,
-          alpn: q['alpn'] ?? '',
-          fingerprint: '',
-          insecure: q['allow_insecure'] == '1',
-        ),
+        // `reduce_rtt` is the older clients' name for the same 0-RTT handshake.
+        if (_yes(q['zero_rtt_handshake']) || _yes(q['reduce_rtt'])) 'zero_rtt_handshake': true,
+        'tls': {
+          ..._tls(
+            enabled: true,
+            serverName: q['sni'] ?? uri.host,
+            alpn: q['alpn'] ?? '',
+            fingerprint: '',
+            insecure: _yes(q['allow_insecure']) || _yes(q['insecure']) || _yes(q['allowInsecure']),
+          ),
+          if (_yes(q['disable_sni'])) 'disable_sni': true,
+        },
       },
     );
   }
@@ -433,7 +448,7 @@ class ShareLink {
           serverName: q['peer'] ?? q['sni'] ?? uri.host,
           alpn: q['alpn'] ?? '',
           fingerprint: '',
-          insecure: q['insecure'] == '1',
+          insecure: _yes(q['insecure']),
         ),
       },
       unsupported: [
@@ -478,7 +493,7 @@ class ShareLink {
           serverName: q['sni'] ?? uri.host,
           alpn: q['alpn'] ?? '',
           fingerprint: q['fp'] ?? '',
-          insecure: q['insecure'] == '1' || q['allowInsecure'] == '1',
+          insecure: _yes(q['insecure']) || _yes(q['allowInsecure']),
         ),
       },
     );
@@ -530,7 +545,13 @@ class ShareLink {
   static bool _requiresXray(Map<String, String> q) =>
       (q['pqv'] ?? '').isNotEmpty ||
       !const {'', 'none'}.contains(q['encryption'] ?? '') ||
-      isXhttp(q['type'] ?? '');
+      isXhttp(q['type'] ?? '') ||
+      isKcp(q['type'] ?? '') ||
+      // Finalmask: fragments, padding and UDP disguises only Xray has.
+      (q['fm'] ?? '').isNotEmpty;
+
+  /// mKCP, under either name links use.
+  static bool isKcp(String network) => network == 'kcp' || network == 'mkcp';
 
   /// XHTTP, under its present name and the one it had first.
   static bool isXhttp(String network) => network == 'xhttp' || network == 'splithttp';
@@ -539,7 +560,10 @@ class ShareLink {
   /// `spx` are not listed: ignoring them still leaves a working connection.
   static List<String> _vlessProblem(Map<String, String> q) {
     final network = q['type'] ?? '';
-    if (!isXhttp(network)) {
+    if (isKcp(network) && (q['fm'] ?? '').isEmpty && XrayConfig.legacyKcpMask(q) == null) {
+      return ['${ServerProblem(ServerProblem.transport, '$network/${q['headerType']}')}'];
+    }
+    if (!isXhttp(network) && !isKcp(network)) {
       final problem = _transportProblem(
         network,
         header: q['headerType'] ?? '',
@@ -552,12 +576,12 @@ class ShareLink {
     // A pinned certificate is what it has instead.
     if (_requiresXray(q) &&
         q['security'] == 'tls' &&
-        q['allowInsecure'] == '1' &&
+        _yes(q['allowInsecure']) &&
         (q['pcs'] ?? '').isEmpty) {
       return ['${const ServerProblem(ServerProblem.insecureTls)}'];
     }
     // HTTP/2 went the same way, so a server needing Xray for something else has none.
-    if (_requiresXray(q) && (network == 'http' || network == 'h2')) {
+    if (_requiresXray(q) && (network == 'http' || network == 'h2' || network == 'quic')) {
       return ['${ServerProblem(ServerProblem.transport, network)}'];
     }
     return const [];
@@ -579,6 +603,9 @@ class ShareLink {
             : ['${ServerProblem(ServerProblem.transport, 'tcp + $header')}'];
       case 'ws' || 'grpc' || 'http' || 'h2' || 'httpupgrade':
         return const [];
+      // sing-box's QUIC transport has no encryption of its own and rides on TLS.
+      case 'quic' when secure:
+        return const [];
       default:
         return ['${ServerProblem(ServerProblem.transport, network)}'];
     }
@@ -592,6 +619,7 @@ class ShareLink {
     required String alpn,
     required String fingerprint,
     required bool insecure,
+    String ech = '',
   }) => {
     'enabled': enabled,
     if (serverName.isNotEmpty) 'server_name': serverName,
@@ -600,7 +628,32 @@ class ShareLink {
     if (ServerCheck.fingerprint(fingerprint) case final name when name.isNotEmpty)
       'utls': {'enabled': true, 'fingerprint': name},
     if (insecure) 'insecure': true,
+    'ech': ?_ech(ech),
   };
+
+  /// A link's `ech`: the config list itself in base64, or a name to look it up
+  /// under, which Xray writes with its DNS server after a plus
+  /// (`cloudflare-ech.com+https://1.1.1.1/dns-query`). sing-box resolves the name
+  /// with its own DNS, so the server part is dropped.
+  static Map<String, Object?>? _ech(String value) {
+    final v = value.trim();
+    if (v.isEmpty) return null;
+    // A domain has a dot and base64 never does.
+    if (v.contains('.')) {
+      final name = v.split('+').first.trim();
+      return name.isEmpty ? null : {'enabled': true, 'query_server_name': name};
+    }
+    final config = v.replaceAll('-', '+').replaceAll('_', '/');
+    if (!RegExp(r'^[A-Za-z0-9+/]+=*$').hasMatch(config)) return null;
+    return {
+      'enabled': true,
+      'config': ['-----BEGIN ECH CONFIGS-----\n$config\n-----END ECH CONFIGS-----'],
+    };
+  }
+
+  /// A yes in any of the spellings links use for one.
+  static bool _yes(String? value) =>
+      const {'1', 'true', 'yes', 'on'}.contains(value?.trim().toLowerCase());
 
   /// sing-box only wants a `transport` block for non-TCP networks; emitting one for
   /// plain TCP is rejected as an unknown transport type.
@@ -623,11 +676,28 @@ class ShareLink {
           'method': 'GET',
         };
       case 'ws':
+        // Xray asks for early data inside the path (`/ws?ed=2560`) and sends it in
+        // the protocol header. Left in the path, the server sees a path it does not
+        // serve.
+        final early = RegExp(r'[?&]ed=(\d+)').firstMatch(path);
+        final cleanPath = early == null
+            ? path
+            : path
+                  .replaceFirst(early.group(0)!, early.group(0)!.startsWith('?') ? '?' : '')
+                  .replaceFirst(RegExp(r'\?&'), '?')
+                  .replaceFirst(RegExp(r'\?$'), '');
+        final earlyBytes = int.tryParse(early?.group(1) ?? '') ?? 0;
         return {
           'type': 'ws',
-          if (path.isNotEmpty) 'path': path,
+          if (cleanPath.isNotEmpty) 'path': cleanPath,
           if (host.isNotEmpty) 'headers': {'Host': host},
+          if (earlyBytes > 0) ...{
+            'max_early_data': earlyBytes,
+            'early_data_header_name': 'Sec-WebSocket-Protocol',
+          },
         };
+      case 'quic':
+        return {'type': 'quic'};
       case 'grpc':
         return {'type': 'grpc', if (serviceName.isNotEmpty) 'service_name': serviceName};
       case 'http' || 'h2':
@@ -711,6 +781,85 @@ class CustomOutbound {
 
   /// Type names that describe the config's plumbing rather than a server.
   static const _notServers = {'direct', 'block', 'dns', 'selector', 'urltest'};
+
+  /// Every server in a whole sing-box config, which is what panels serve to
+  /// sing-box clients. Null when [source] is not a JSON object.
+  ///
+  /// A server that dials through another (`detour`) takes that one along as its
+  /// chain. One whose detour is missing or loops is left out: it would connect
+  /// from somewhere other than the provider meant. ShadowTLS outbounds only exist
+  /// to be dialled through, so they are not servers of their own.
+  static List<Outbound>? parseAll(String source) {
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(source);
+    } on FormatException {
+      return null;
+    }
+    if (decoded is! Map) return null;
+    final root = decoded.cast<String, Object?>();
+    final entries = [
+      for (final key in const ['outbounds', 'endpoints'])
+        if (root[key] case final List list)
+          for (final entry in list.whereType<Map>()) entry.cast<String, Object?>(),
+    ];
+    if (entries.isEmpty) {
+      try {
+        return [parse(source)];
+      } on FormatException {
+        return const [];
+      }
+    }
+    final byTag = {
+      for (final entry in entries)
+        if (entry['tag'] case final String tag) tag: entry,
+    };
+    final helpers = {
+      for (final entry in entries)
+        if (entry['detour'] case final String target when byTag[target]?['type'] == 'shadowtls')
+          target,
+    };
+    final servers = <Outbound>[];
+    for (final entry in entries) {
+      final type = entry['type'];
+      if (type is! String || _notServers.contains(type) || helpers.contains(entry['tag'])) {
+        continue;
+      }
+      // The old WireGuard outbound, which sing-box has since removed; the
+      // endpoint form, with its peers, is the one that still starts.
+      if (type == 'wireguard' && entry['peers'] is! List) continue;
+      final chain = <Map<String, Object?>>[];
+      final visited = {entry['tag']};
+      var next = entry['detour'];
+      var complete = true;
+      while (next is String) {
+        final link = byTag[next];
+        if (link == null || !visited.add(next) || chain.length >= 4) {
+          complete = false;
+          break;
+        }
+        chain.add(_bare(link));
+        next = link['detour'];
+      }
+      if (!complete) continue;
+      final given = entry['tag'];
+      final tag = given is String && given.trim().isNotEmpty
+          ? given.trim()
+          : '${entry['server'] ?? type}';
+      servers.add(
+        Outbound(tag: tag, type: type, json: {..._bare(entry), 'tag': tag}, chain: chain),
+      );
+    }
+    return servers;
+  }
+
+  /// An entry without what tied it into the config it came from: its place in the
+  /// chain, which the config builder writes again, and the DNS server it named,
+  /// which is not in Trefoil's config.
+  static Map<String, Object?> _bare(Map<String, Object?> entry) => {...entry}
+    ..remove('tag')
+    ..remove('detour')
+    ..remove('domain_resolver');
 
   /// Returns the parsed outbound, or throws [FormatException] with a reason.
   ///

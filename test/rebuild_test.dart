@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:trefoil/core/action_error.dart';
+import 'package:trefoil/core/exit_ip.dart';
 import 'package:trefoil/core/profile/config_builder.dart';
 import 'package:trefoil/core/profile/loopback_auth.dart';
 import 'package:trefoil/core/profile/profile_store.dart';
@@ -15,6 +16,7 @@ import 'package:trefoil/core/tunnel_controller.dart';
 import 'package:trefoil/core/tunnel_status.dart';
 import 'package:trefoil/l10n/app_localizations.dart';
 import 'package:trefoil/main.dart';
+import 'package:trefoil/ui/app_theme.dart';
 import 'package:trefoil/ui/home_screen.dart';
 
 /// A channel whose streams the test drives, standing in for the native side.
@@ -122,6 +124,22 @@ class _FakeChannel extends TunnelChannel {
   }
 }
 
+class _LoopbackHttp extends HttpOverrides {}
+
+/// Route the trace probe to a test response without opening an external socket.
+class _TraceClient implements HttpClient {
+  _TraceClient(this.respond);
+  final Future<HttpClientRequest> Function(Uri) respond;
+  @override
+  Duration? connectionTimeout;
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) => respond(url);
+  @override
+  void close({bool force = false}) {}
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 void main() {
   late Directory dir;
   late _FakeChannel channel;
@@ -175,6 +193,148 @@ void main() {
   }
 
   const connected = TunnelStatus(stage: TunnelStage.started, trafficAvailable: true);
+
+  test('only the system palette follows Android, falling back to Trefoil indigo', () {
+    for (final brightness in Brightness.values) {
+      final wallpaper = ColorScheme.fromSeed(seedColor: Colors.lime, brightness: brightness);
+      final fallback = AppPalette.indigo.colors(brightness);
+      expect(AppPalette.system.colors(brightness), fallback);
+      expect(AppPalette.system.colors(brightness, device: wallpaper).primary, wallpaper.primary);
+      for (final preset in AppPalette.values.where((p) => p != AppPalette.system)) {
+        final theme = trefoilTheme(preset, brightness, device: wallpaper);
+        expect(theme.colorScheme, preset.colors(brightness));
+        expect(theme.brightness, brightness);
+      }
+    }
+  });
+
+  test('palette selection updates immediately without starting the tunnel', () async {
+    final update = controller.setPalette(AppPalette.ocean);
+    expect(controller.paletteListenable.value, AppPalette.ocean);
+    await update;
+    await controller.setThemeMode(ThemeMode.dark);
+    final saved = await ProfileStore(directory: dir).load();
+    expect(saved.palette, AppPalette.ocean);
+    expect(saved.themeModeName, 'dark');
+    expect(channel.calls, isEmpty);
+  });
+
+  testWidgets('the route dialog can be dismissed without enabling lookups', (tester) async {
+    await mount(tester);
+    await tester.tap(find.text('Show IP route'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Cloudflare'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(controller.ipRoute, isFalse);
+  });
+
+  group('IP route', () {
+    setUp(() async {
+      await controller.updateSettings(ConfigBuilder(routing: const RoutingSettings()));
+      await controller.addFromLink('trojan://pw@example.com:443#S');
+      channel.calls.clear();
+    });
+
+    test('exit address consent alone never sends a pre-tunnel request', () async {
+      final requests = <Uri>[];
+      await HttpOverrides.runZoned(
+        () async {
+          await controller.setAutoCheckIp(true);
+          await controller.connect();
+        },
+        createHttpClient: (_) => _TraceClient((url) async {
+          requests.add(url);
+          throw const SocketException('offline');
+        }),
+      );
+      expect(requests, isEmpty);
+      expect(channel.calls, ['start']);
+    });
+
+    test('a failed country check does not prevent a start', () async {
+      await controller.setIpRoute(true);
+      expect((await ProfileStore(directory: dir).load()).ipRoute, isTrue);
+      final requests = <Uri>[];
+      await HttpOverrides.runZoned(
+        controller.connect,
+        createHttpClient: (_) => _TraceClient((url) async {
+          requests.add(url);
+          throw const SocketException('offline');
+        }),
+      );
+      expect(requests, [Uri.parse(ExitIpProbe.endpoint)]);
+      expect(controller.originCountry, isNull);
+      expect(channel.calls, ['start']);
+    });
+
+    test('a fresh connection checks each side once and forgets both on stop', () async {
+      await controller.setIpRoute(true);
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final client = _LoopbackHttp().createHttpClient(null);
+      addTearDown(() async {
+        client.close(force: true);
+        await server.close(force: true);
+      });
+      final requests = <Uri>[];
+      server.listen((request) {
+        final before = channel.calls.isEmpty;
+        request.response.write(before ? 'ip=192.0.2.1\nloc=ID' : 'ip=203.0.113.1\nloc=SG');
+        unawaited(request.response.close());
+      });
+      // Subscribe to status events in the same HTTP zone as the initial start.
+      controller.dispose();
+      controller = TunnelController(
+        channel: channel,
+        store: ProfileStore(directory: dir),
+      );
+      await HttpOverrides.runZoned(
+        () async {
+          await controller.init();
+          await controller.connect();
+          expect(controller.originCountry, 'ID');
+          expect(controller.exitIp.value, isNull);
+          expect(channel.calls, ['start']);
+          final found = Completer<void>();
+          controller.exitIp.addListener(() {
+            if (!found.isCompleted) found.complete();
+          });
+          channel.tick(connected);
+          await found.future.timeout(const Duration(seconds: 2));
+          expect(controller.exitIp.value?.country, 'SG');
+          channel.tick(connected);
+          channel.tick(TunnelStatus.disconnected);
+          await Future<void>.delayed(Duration.zero);
+          expect(controller.originCountry, isNull);
+          expect(controller.exitIp.value, isNull);
+          expect(requests, List.filled(2, Uri.parse(ExitIpProbe.endpoint)));
+        },
+        createHttpClient: (_) => _TraceClient((url) {
+          requests.add(url);
+          return client.getUrl(Uri.parse('http://127.0.0.1:${server.port}/'));
+        }),
+      );
+    });
+
+    test('a cancelled pre-tunnel check never starts the tunnel', () async {
+      await controller.setIpRoute(true);
+      final requested = Completer<void>();
+      final pending = Completer<HttpClientRequest>();
+      final start = HttpOverrides.runZoned(
+        controller.connect,
+        createHttpClient: (_) => _TraceClient((url) {
+          requested.complete();
+          return pending.future;
+        }),
+      );
+      await requested.future.timeout(const Duration(seconds: 2));
+      await controller.disconnect();
+      pending.completeError(const SocketException('offline'));
+      await start;
+      expect(channel.calls, ['stop']);
+      expect(controller.originCountry, isNull);
+    });
+  });
 
   /// A stream event is delivered in a microtask, so the first pump renders a frame
   /// the controller has not seen yet. Without the second, a test that counts
@@ -256,6 +416,16 @@ void main() {
     await mount(tester);
     channel.tick(connected);
     await deliver(tester);
+    channel.tick(
+      const TunnelStatus(stage: TunnelStage.started, trafficAvailable: true, downlink: 8000),
+    );
+    await deliver(tester);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Live speed'));
+    await tester.tap(find.text('Live speed'));
+    await tester.pumpAndSettle();
+    expect(find.text('Now'), findsOneWidget);
+    await deliver(tester);
 
     // Nothing claims an attribution before one has been measured.
     expect(find.text('Proxy'), findsNothing);
@@ -279,6 +449,16 @@ void main() {
     // that is no longer carrying any.
     await mount(tester);
     channel.tick(connected);
+    await deliver(tester);
+    channel.tick(
+      const TunnelStatus(stage: TunnelStage.started, trafficAvailable: true, downlink: 8000),
+    );
+    await deliver(tester);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Live speed'));
+    await tester.tap(find.text('Live speed'));
+    await tester.pumpAndSettle();
+    expect(find.text('Now'), findsOneWidget);
     channel.split(const TrafficSplit(proxyDown: 2048));
     await deliver(tester);
     expect(find.text('Proxy'), findsNWidgets(2));
@@ -479,9 +659,14 @@ void main() {
 
     // The test font draws every glyph a full em wide, so "narrow" here is narrow for
     // that font, not for Roboto.
-    testWidgets('roomy: one status line, and icons on the mode buttons', (tester) async {
+    testWidgets('roomy: uptime sits below the status and mode buttons retain icons', (
+      tester,
+    ) async {
       await show(tester, width: 1400, scale: 1.0);
-      expect(find.text('  ·  '), findsOneWidget);
+      expect(
+        tester.getTopLeft(find.textContaining(RegExp(r'^1:0[0-9]:[0-9][0-9]$'))).dy,
+        greaterThan(tester.getTopLeft(find.text('Connected')).dy),
+      );
       expect(find.byIcon(Icons.alt_route), findsOneWidget);
     });
 

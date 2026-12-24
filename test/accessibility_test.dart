@@ -30,8 +30,10 @@ class _Channel extends TunnelChannel {
   @override
   Stream<TrafficSplit> get trafficSplit => _traffic.stream;
 
+  TunnelStatus launch = TunnelStatus.disconnected;
+
   @override
-  Future<TunnelStatus> currentStatus() async => TunnelStatus.disconnected;
+  Future<TunnelStatus> currentStatus() async => launch;
 
   Future<void> close() async {
     await _status.close();
@@ -51,11 +53,17 @@ class _Channel extends TunnelChannel {
 /// These tests read the semantics tree rather than the pixels, which is the only
 /// place the difference shows.
 void main() {
-  Future<TunnelController> mount(WidgetTester tester, Widget home, {ProfileData? seed}) async {
+  Future<TunnelController> mount(
+    WidgetTester tester,
+    Widget home, {
+    ProfileData? seed,
+    TunnelStatus? launch,
+  }) async {
     final dir = Directory.systemTemp.createTempSync('trefoil-a11y');
     addTearDown(() => dir.deleteSync(recursive: true));
 
     final channel = _Channel();
+    if (launch != null) channel.launch = launch;
     addTearDown(channel.close);
     final controller = TunnelController(
       channel: channel,
@@ -129,9 +137,13 @@ void main() {
   testWidgets('a figure that has not arrived says so, rather than an em dash', (tester) async {
     final handle = tester.ensureSemantics();
 
-    // Nothing has connected, so the core has reported no traffic and both counters
-    // stand at the placeholder.
-    await mount(tester, HomeScreen(onAddServer: () {}));
+    // Connected, but the core has reported no traffic yet, so both counters stand
+    // at the placeholder. (Disconnected, the speed card is not shown at all.)
+    await mount(
+      tester,
+      HomeScreen(onAddServer: () {}),
+      launch: const TunnelStatus(stage: TunnelStage.started, profileName: 'x'),
+    );
 
     expect(find.text('—'), findsNWidgets(2));
     // "No reading yet", twice: once for each direction. Spoken, the em dash is

@@ -189,6 +189,7 @@ class _AppShellState extends State<AppShell> {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
 
+    final colors = Theme.of(context).colorScheme;
     final body = FadeThroughStack(index: _index, children: _tabs);
 
     // A rail on anything wide enough for one. A bottom bar on a tablet or an
@@ -199,6 +200,8 @@ class _AppShellState extends State<AppShell> {
         body: Row(
           children: [
             NavigationRail(
+              backgroundColor: colors.surfaceContainerLow,
+              indicatorColor: colors.primaryContainer,
               selectedIndex: _index,
               onDestinationSelected: (value) => setState(() => _index = value),
               labelType: NavigationRailLabelType.all,
@@ -241,6 +244,8 @@ class _AppShellState extends State<AppShell> {
         children: [
           _ReconnectStrip(visible: needsReconnect),
           NavigationBar(
+            backgroundColor: colors.surfaceContainerLow,
+            indicatorColor: colors.primaryContainer,
             selectedIndex: _index,
             onDestinationSelected: (value) => setState(() => _index = value),
             destinations: [

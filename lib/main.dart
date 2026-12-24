@@ -5,6 +5,7 @@ import 'l10n/app_localizations.dart';
 
 import 'core/tunnel_controller.dart';
 import 'ui/app_shell.dart';
+import 'ui/app_theme.dart';
 
 void main() {
   runApp(const TrefoilApp());
@@ -49,6 +50,11 @@ class TrefoilApp extends StatefulWidget {
 
 class _TrefoilAppState extends State<TrefoilApp> {
   final TunnelController _controller = TunnelController();
+  late final _preferences = Listenable.merge([
+    _controller.localeListenable,
+    _controller.themeModeListenable,
+    _controller.paletteListenable,
+  ]);
 
   @override
   void initState() {
@@ -66,74 +72,23 @@ class _TrefoilAppState extends State<TrefoilApp> {
   Widget build(BuildContext context) {
     return TunnelScope(
       controller: _controller,
-      // Android 12+ exposes a palette derived from the wallpaper. Using it where it
-      // exists makes the app look like part of the system; the brand colour stays the
-      // fallback everywhere else, including on the launcher icon, which cannot follow
-      // the wallpaper.
-      //
-      // Listening to the locale alone, rather than to the whole controller, is what
-      // keeps this cheap. Rebuilding here rebuilds `MaterialApp` and with it every
-      // route below it; the controller changes for all sorts of reasons that have no
-      // bearing on the app's theme or language.
-      child: ValueListenableBuilder<ThemeMode>(
-        valueListenable: _controller.themeModeListenable,
-        builder: (context, themeMode, _) => ValueListenableBuilder<Locale?>(
-          valueListenable: _controller.localeListenable,
-          builder: (context, locale, _) => DynamicColorBuilder(
-            builder: (lightDynamic, darkDynamic) => MaterialApp(
-              onGenerateTitle: (context) => AppLocalizations.of(context).appTitle,
-              debugShowCheckedModeBanner: false,
-              theme: _theme(Brightness.light, lightDynamic),
-              darkTheme: _theme(Brightness.dark, darkDynamic),
-              themeMode: themeMode,
-              localizationsDelegates: AppLocalizations.localizationsDelegates,
-              supportedLocales: AppLocalizations.supportedLocales,
-              // Null follows the device language, which is what most people want and
-              // what a fresh install gets.
-              locale: locale,
-              home: const AppShell(),
-            ),
+      // Connection and traffic updates must not rebuild MaterialApp.
+      child: ListenableBuilder(
+        listenable: _preferences,
+        builder: (context, _) => DynamicColorBuilder(
+          builder: (lightDynamic, darkDynamic) => MaterialApp(
+            onGenerateTitle: (context) => AppLocalizations.of(context).appTitle,
+            debugShowCheckedModeBanner: false,
+            theme: trefoilTheme(_controller.palette, Brightness.light, device: lightDynamic),
+            darkTheme: trefoilTheme(_controller.palette, Brightness.dark, device: darkDynamic),
+            themeMode: _controller.themeMode,
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            locale: _controller.locale,
+            home: const AppShell(),
           ),
         ),
       ),
-    );
-  }
-
-  static const _brandSeed = Color(0xFF4C5FD5);
-
-  /// Built once. Deriving a scheme from a seed runs the whole Material colour
-  /// algorithm, and the seed is a compile-time constant, so there is nothing to
-  /// recompute -- but it used to be recomputed on every rebuild of this widget.
-  static final _brandLight = ColorScheme.fromSeed(seedColor: _brandSeed);
-  static final _brandDark = ColorScheme.fromSeed(
-    seedColor: _brandSeed,
-    brightness: Brightness.dark,
-  );
-
-  static ThemeData _theme(Brightness brightness, ColorScheme? dynamicScheme) {
-    // harmonized() nudges the wallpaper palette toward the brand hue, so accents stay
-    // recognisably this app rather than becoming whatever the wallpaper happens to be.
-    final scheme =
-        dynamicScheme?.harmonized() ?? (brightness == Brightness.light ? _brandLight : _brandDark);
-    return ThemeData(
-      colorScheme: scheme,
-      useMaterial3: true,
-      scaffoldBackgroundColor: scheme.surface,
-      appBarTheme: AppBarTheme(
-        backgroundColor: scheme.surface,
-        surfaceTintColor: scheme.surfaceTint,
-        centerTitle: false,
-      ),
-      cardTheme: CardThemeData(
-        elevation: 0,
-        color: scheme.surfaceContainerLow,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        clipBehavior: Clip.antiAlias,
-      ),
-      listTileTheme: const ListTileThemeData(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.all(Radius.circular(12))),
-      ),
-      inputDecorationTheme: const InputDecorationTheme(border: OutlineInputBorder()),
     );
   }
 }

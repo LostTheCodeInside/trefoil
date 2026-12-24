@@ -24,7 +24,14 @@ signing key match.
 
 ## Features
 
-- **Servers.** Subscriptions (link list, base64 or Clash/Meta YAML), share links, QR
+- **Appearance.** Open Settings → General → Color palette to follow Android
+  colors or choose a preset independently of light and dark mode.
+- **Home.** Tap the speed graph for the last minute of traffic. To map approximate
+  countries, enable **Show IP route** before connecting. This lets Cloudflare see
+  your public IP both before the tunnel starts and after it connects.
+- **Servers.** Tap **+** to import a server. Search by name, host, protocol or
+  subscription. The check marks your selection and **Active** identifies the live proxy.
+  Imports include subscriptions (link list, base64 or Clash/Meta YAML), share links, QR
   codes, and WireGuard or AmneziaWG `.conf` files. Links can also be shared to the app
   or tapped in a browser or chat. Protocols: `vless` (incl. REALITY), `vmess`,
   `trojan`, `ss`, `hysteria`, `hysteria2`, `tuic`, `anytls`, `socks` and `wireguard`.

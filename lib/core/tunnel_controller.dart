@@ -81,6 +81,54 @@ class TunnelController extends ChangeNotifier {
   /// line renders it.
   final ValueNotifier<ExitIp?> exitIp = ValueNotifier(null);
 
+  // Keep only the country of the pre-tunnel lookup, never the original address.
+  String? _originCountry;
+  String? get originCountry => _originCountry;
+
+  // The origin lookup holds up a connect by up to 1.8 s and goes out in the open, so
+  // its answer is reused for a while: the country a phone is in rarely changes
+  // within half an hour.
+  ({String country, DateTime at})? _origin;
+  static const _originFresh = Duration(minutes: 30);
+  bool get ipRoute => _data.ipRoute;
+  bool get _checkExit => autoCheckIp || ipRoute;
+
+  Future<void> setIpRoute(bool enabled) async {
+    if (enabled == ipRoute) return;
+    _data = _data.copyWith(ipRoute: enabled);
+    _originCountry = null;
+    _origin = null;
+    _forgetExitIp();
+    final saved = await _persist();
+    if (_disposed || enabled != ipRoute) return;
+    if (!saved && enabled) {
+      _data = _data.copyWith(ipRoute: false);
+      _originCountry = null;
+      _forgetExitIp();
+      notifyListeners();
+    }
+    // Turned off and not saved: off it stays, but on disk it is still on, and the
+    // next launch would take back a permission the user withdrew.
+    if (!saved && !enabled) unawaited(_saveAgain(() => !ipRoute));
+    if (_status.stage.isActive && _checkExit) unawaited(refreshExitIp());
+  }
+
+  /// Saves again, quietly, until it works or [wanted] stops being true; the user has
+  /// already been told once that saving failed. For a withdrawn permission, which
+  /// must not come back.
+  Future<void> _saveAgain(bool Function() wanted) async {
+    for (var wait = const Duration(seconds: 2); wait <= const Duration(minutes: 1); wait *= 2) {
+      await Future<void>.delayed(wait);
+      if (_disposed || !wanted()) return;
+      // A restore in flight writes the profile itself, with this device's choice.
+      if (_restoreWrite != null) continue;
+      try {
+        await _store.save(_data);
+        return;
+      } catch (_) {}
+    }
+  }
+
   /// Pinged when the outbound groups change — latency results, the live selection,
   /// and whether a measurement is in flight. Only the server list listens.
   final Listenable groupsChanged = _Signal();
@@ -153,6 +201,9 @@ class TunnelController extends ChangeNotifier {
 
   ThemeMode get themeMode => themeModeListenable.value;
 
+  final ValueNotifier<AppPalette> paletteListenable = ValueNotifier(AppPalette.system);
+  AppPalette get palette => paletteListenable.value;
+
   /// Translations the notification needs for the traffic split.
   ///
   /// Held here rather than looked up at the point of use because this layer has no
@@ -190,7 +241,7 @@ class TunnelController extends ChangeNotifier {
   Future<void> setAutoCheckIp(bool value) async {
     _data = _data.copyWith(autoCheckIp: value);
     await _persist();
-    if (value) {
+    if (_checkExit && _status.stage.isActive) {
       unawaited(refreshExitIp());
     } else {
       _forgetExitIp();
@@ -219,12 +270,13 @@ class TunnelController extends ChangeNotifier {
   /// Only the latest lookup may answer, and only while what it asked about is still so.
   int _exitIpLookup = 0;
 
-  /// Looks up the exit address. Safe to call when disconnected; it simply reports
-  /// whatever route the app currently has.
+  /// Only probe an active connection. Checking outside the tunnel requires
+  /// separate consent and is limited to the start sequence.
   ///
   /// The answer takes seconds, which is long enough to disconnect or to change server.
   /// One that comes back after that is an address nothing leaves through any more.
   Future<void> refreshExitIp() async {
+    if (!_checkExit || !_status.stage.isActive) return;
     final lookup = ++_exitIpLookup;
     final found = await const ExitIpProbe().lookup();
     if (_disposed || lookup != _exitIpLookup) return;
@@ -241,6 +293,19 @@ class TunnelController extends ChangeNotifier {
     _data = _data.copyWith(themeModeName: mode.name);
     themeModeListenable.value = mode;
     await _persist();
+  }
+
+  Future<void> setPalette(AppPalette choice) async {
+    if (choice == palette) return;
+    final generation = _profileGeneration;
+    final previous = palette;
+    _data = _data.copyWith(palette: choice);
+    paletteListenable.value = choice;
+    if (!await _persist() && !_disposed && palette == choice && _profileGeneration == generation) {
+      _data = _data.copyWith(palette: previous);
+      paletteListenable.value = previous;
+      notifyListeners();
+    }
   }
 
   static ThemeMode _themeModeOf(String name) =>
@@ -274,6 +339,27 @@ class TunnelController extends ChangeNotifier {
   /// The per-app rules the running tunnel was started with. See [appIsTunnelled].
   PerAppRules? _appliedPerApp;
 
+  /// The server list the running config was built from.
+  ///
+  /// A subscription refresh that rotates a server's credentials keeps its tag, so a
+  /// live switch to it would still dial what the panel no longer accepts.
+  List<Outbound>? _appliedServers;
+
+  /// The rule sets the running config references.
+  Set<String>? _appliedRuleSets;
+
+  /// A server in the running config has been renamed since. The core still knows it
+  /// by the old name only, so it can be neither shown as in use nor switched to.
+  bool _appliedServerRenamed = false;
+
+  /// [_serversChanged], worked out once per server list: it is read during build.
+  List<Outbound>? _serversCheckedFor;
+  bool _serversStale = false;
+
+  /// The attempt whose missing rule sets have been asked for again. See
+  /// [_retryMissingRuleSets].
+  int? _ruleSetRetryFor;
+
   /// [_settings] encoded, recomputed only when the settings themselves change.
   ///
   /// This used to be encoded twice on every read, and the read happens in the shell's
@@ -288,7 +374,35 @@ class TunnelController extends ChangeNotifier {
   bool get needsReconnect {
     final applied = _appliedSettingsEncoded;
     if (!_status.stage.isActive || applied == null) return false;
-    return applied != _settingsEncoded;
+    return applied != _settingsEncoded ||
+        _ruleSetsLanded ||
+        _serversChanged ||
+        _appliedServerRenamed;
+  }
+
+  /// A rule set that was missing at connect has been downloaded since.
+  bool get _ruleSetsLanded {
+    final applied = _appliedRuleSets;
+    return applied != null && _ruleSetPaths.keys.any((id) => !applied.contains(id));
+  }
+
+  /// A server in the running config now has other settings under the same tag. A
+  /// server added or removed is not this: one not in the config cannot be switched to.
+  bool get _serversChanged {
+    final applied = _appliedServers;
+    final current = _data.servers;
+    if (applied == null || identical(current, applied)) return false;
+    if (!identical(current, _serversCheckedFor)) {
+      _serversCheckedFor = current;
+      final before = {for (final server in applied) server.tag: server};
+      _serversStale = current.any((server) {
+        final was = before[server.tag];
+        return was != null &&
+            !identical(was, server) &&
+            jsonEncode(was.toStorage()) != jsonEncode(server.toStorage());
+      });
+    }
+    return _serversStale;
   }
 
   /// The quick routing mode the core reports, or null while disconnected.
@@ -468,6 +582,7 @@ class TunnelController extends ChangeNotifier {
     localeListenable.addListener(_tellNativeLocale);
     _tellNativeLocale();
     themeModeListenable.value = _themeModeOf(_data.themeModeName);
+    paletteListenable.value = _data.palette;
     _applyCrashReports();
     _loading = false;
     if (_data.damaged) _fail(const ActionError(ActionErrorKind.profileDamaged));
@@ -482,8 +597,13 @@ class TunnelController extends ChangeNotifier {
       // correct this the moment anything actually happens.
     }
     unawaited(_flagStaleRunningConfig());
+    if (_status.stage.isActive && _checkExit) unawaited(refreshExitIp());
 
     unawaited(_autoRefreshSubscriptions());
+    _subscriptionTimer = Timer.periodic(
+      subscriptionCheckEvery,
+      (_) => unawaited(_autoRefreshSubscriptions()),
+    );
     unawaited(refreshServerUsage());
 
     _statusSub = _channel.status.listen((value) {
@@ -495,12 +615,21 @@ class TunnelController extends ChangeNotifier {
         _latencyView = null;
         _signal(groupsChanged);
       }
+      if (value.stage == TunnelStage.stopped &&
+          (previous.stage != TunnelStage.stopped || value.error != null)) {
+        _originCountry = null;
+        // They describe a running config, and there is none now.
+        _appliedServers = null;
+        _appliedRuleSets = null;
+        _appliedServerRenamed = false;
+      }
       if (value.stage != previous.stage) {
         _forgetExitIp();
         if (value.stage.isActive) {
           // Deliberately after the tunnel reports started rather than on the first
           // byte: the answer is only meaningful once traffic can actually flow.
-          if (_data.autoCheckIp) unawaited(refreshExitIp());
+          if (_checkExit) unawaited(refreshExitIp());
+          unawaited(_retryMissingRuleSets());
         } else {
           // The core that was measuring is gone, and its answer with it.
           _endTest();
@@ -509,6 +638,9 @@ class TunnelController extends ChangeNotifier {
           // moment the totals are complete.
           unawaited(refreshServerUsage());
         }
+      } else if (value.stage.isActive && value.mode != previous.mode && _checkExit) {
+        _forgetExitIp();
+        unawaited(refreshExitIp());
       }
       // Only a change the rest of the app can see is worth rebuilding for. The
       // counters move every second and are published on [telemetry] instead.
@@ -535,7 +667,7 @@ class TunnelController extends ChangeNotifier {
         // that would say so.
         if (wasActive != null && activeTag != wasActive) {
           _forgetExitIp();
-          if (_data.autoCheckIp) unawaited(refreshExitIp());
+          if (_checkExit) unawaited(refreshExitIp());
         }
         // Group updates arrive on their own signal precisely so a latency reading
         // does not rebuild the tree. Health is the exception: it changes rarely, and
@@ -569,6 +701,7 @@ class TunnelController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _subscriptionTimer?.cancel();
     _statusSub?.cancel();
     _logSub?.cancel();
     _groupSub?.cancel();
@@ -576,6 +709,7 @@ class TunnelController extends ChangeNotifier {
     telemetry.dispose();
     localeListenable.dispose();
     themeModeListenable.dispose();
+    paletteListenable.dispose();
     exitIp.dispose();
     (logsChanged as _Signal).dispose();
     (groupsChanged as _Signal).dispose();
@@ -657,10 +791,30 @@ class TunnelController extends ChangeNotifier {
         _fail(const ActionError(ActionErrorKind.vpnPermission));
         return;
       }
+      // A replacement still uses the previous tunnel, so it cannot supply a
+      // new origin. A failed or cancelled lookup must never prevent a start.
+      if (!replace && _status.stage == TunnelStage.stopped) {
+        _originCountry = null;
+        final known = _origin;
+        if (ipRoute && known != null && DateTime.now().difference(known.at) < _originFresh) {
+          _originCountry = known.country;
+        } else if (ipRoute) {
+          final lookup = _exitIpLookup;
+          final before = await const ExitIpProbe(timeout: Duration(milliseconds: 1800)).lookup();
+          if (overtaken() || _status.stage != TunnelStage.stopped) return;
+          if (ipRoute && lookup == _exitIpLookup) {
+            _originCountry = before?.country;
+            if (before != null && before.country.isNotEmpty) {
+              _origin = (country: before.country, at: DateTime.now());
+            }
+          }
+        }
+      }
+      final ruleSetPaths = _ruleSetPaths;
       final config = await settings.buildOffThread(
         server,
         servers: servers,
-        ruleSetPaths: _ruleSetPaths,
+        ruleSetPaths: ruleSetPaths,
         loopback: loopback,
       );
       // A large config is built on another isolate, long enough for a disconnect.
@@ -671,7 +825,9 @@ class TunnelController extends ChangeNotifier {
         xrayConfig: xrayConfig,
         // Passed verbatim; the core that reads it is the only thing that knows what
         // these parameters mean.
-        amneziaConfig: amneziaServer?.amneziaConf,
+        amneziaConfig: amneziaServer == null
+            ? null
+            : ConfigBuilder.amneziaConfFor(amneziaServer, server),
         amneziaSocks: loopback,
         proxyLabel: _proxyLabel,
         directLabel: _directLabel,
@@ -681,8 +837,16 @@ class TunnelController extends ChangeNotifier {
       if (overtaken()) return;
       _appliedSettingsEncoded = settingsEncoded;
       _appliedPerApp = settings.perApp;
+      _appliedServers = servers;
+      _appliedRuleSets = ruleSetPaths.keys.toSet();
+      _appliedServerRenamed = false;
+      _serversCheckedFor = null;
+      unawaited(_retryMissingRuleSets());
     } on TunnelException catch (e) {
-      if (!overtaken()) _fail(e);
+      if (!overtaken()) {
+        if (!replace) _originCountry = null;
+        _fail(e);
+      }
       return;
     }
     // With nothing chosen the first server stands in for it, and the first is whichever
@@ -762,9 +926,13 @@ class TunnelController extends ChangeNotifier {
     // Anything still getting ready to start stops here.
     _attempt++;
     final preparing = isPreparing;
+    if (_status.stage == TunnelStage.stopped) _originCountry = null;
     _connecting = false;
     _appliedSettingsEncoded = null;
     _appliedPerApp = null;
+    _appliedServers = null;
+    _appliedRuleSets = null;
+    _appliedServerRenamed = false;
     if (preparing) notifyListeners();
     try {
       await _channel.stop();
@@ -1077,9 +1245,25 @@ class TunnelController extends ChangeNotifier {
     if (decoded is! Map) throw const FormatException('Backup content is not readable');
     final restored = _store.decode(decoded.cast<String, Object?>());
 
+    // The switches that open this device up stay as they are here. A backup is a file
+    // that can come from anywhere, and restoring one must not quietly turn off
+    // certificate checks, put the proxies on the network, take the login off them or
+    // open the control API with someone else's secret.
     final settings = (restored.settings ?? ConfigBuilder(routing: RoutingSettings.defaults))
+        .copyWith(
+          allowInsecure: _settings.allowInsecure,
+          shareInLocalNetwork: _settings.shareInLocalNetwork,
+          localProxyAuth: _settings.localProxyAuth,
+          clashApiPort: _settings.clashApiPort,
+          clashApiSecret: _settings.clashApiSecret,
+        )
         .withProxyCredentials();
-    final next = restored.copyWith(settings: settings);
+    // A backup from another device cannot grant pre-tunnel lookup consent.
+    final next = restored.copyWith(
+      settings: settings,
+      ipRoute: ipRoute,
+      insecureDownloads: _data.insecureDownloads,
+    );
     final encodedSettings = jsonEncode(settings.toJson());
 
     // Publish only after the atomic rename. A failed write must leave every
@@ -1097,10 +1281,13 @@ class TunnelController extends ChangeNotifier {
     _data = next;
     _settings = settings;
     _settingsEncoded = encodedSettings;
+    _forgetExitIp();
+    if (_checkExit && _status.stage.isActive) unawaited(refreshExitIp());
     _applyCrashReports();
     final code = restored.localeCode;
     localeListenable.value = code == null ? null : Locale(code);
     themeModeListenable.value = _themeModeOf(restored.themeModeName);
+    paletteListenable.value = restored.palette;
     notifyListeners();
     unawaited(refreshRuleSets());
   }
@@ -1190,10 +1377,14 @@ class TunnelController extends ChangeNotifier {
           .fetch(url, subscriptionId: id);
       final subscription = Subscription(
         id: id,
-        name: name.isEmpty ? Uri.tryParse(url)?.host ?? 'Subscription' : name,
+        // The user's name, then the one the provider gives itself, then the address.
+        name: name.isNotEmpty ? name : result.title ?? Uri.tryParse(url)?.host ?? 'Subscription',
         url: url,
         updatedAt: DateTime.now(),
         usage: result.usage,
+        updateInterval: result.interval,
+        supportUrl: result.supportUrl,
+        announce: result.announce,
       );
       _data = _data.copyWith(subscriptions: [..._data.subscriptions, subscription]);
       await _addServers(result.servers, selectFirst: _data.servers.isEmpty);
@@ -1204,29 +1395,48 @@ class TunnelController extends ChangeNotifier {
     }
   }
 
-  /// How long a subscription may go unrefreshed before the app updates it on launch.
+  /// How long a subscription may go unrefreshed before the app updates it, when the
+  /// provider does not say.
   static const _subscriptionMaxAge = Duration(hours: 12);
 
-  /// Quietly refreshes stale subscriptions at startup.
+  /// How often [_autoRefreshSubscriptions] looks again while the app runs. Checking
+  /// costs nothing; only a subscription past its age is fetched.
+  static const subscriptionCheckEvery = Duration(hours: 1);
+
+  Timer? _subscriptionTimer;
+  bool _autoRefreshing = false;
+
+  /// Quietly refreshes stale subscriptions, at startup and then every
+  /// [subscriptionCheckEvery]. A tunnel can stay up for days, and a refresh only at
+  /// launch left its servers that old.
   ///
   /// Failures are swallowed rather than reported: this runs without the user asking
   /// for it, and a provider being briefly unreachable is not something to interrupt
-  /// them about. The existing servers keep working.
+  /// them about. The existing servers keep working, and the list says how old they are.
   Future<void> _autoRefreshSubscriptions() async {
-    final now = DateTime.now();
+    if (_autoRefreshing) return;
+    _autoRefreshing = true;
     final generation = _profileGeneration;
-    for (final subscription in [..._data.subscriptions]) {
-      if (generation != _profileGeneration) return;
-      final updatedAt = subscription.updatedAt;
-      if (updatedAt != null && now.difference(updatedAt) < _subscriptionMaxAge) continue;
-      try {
-        // _refresh, not refreshSubscription: the latter reports failures to the
-        // user, which for a refresh nobody asked for means an error snackbar on
-        // launch every time the device happens to be offline.
-        await _refresh(subscription);
-      } catch (_) {
-        // Deliberately silent; see above.
+    var changed = false;
+    try {
+      for (final subscription in [..._data.subscriptions]) {
+        if (_disposed || generation != _profileGeneration) return;
+        final updatedAt = subscription.updatedAt;
+        final maxAge = subscription.updateInterval ?? _subscriptionMaxAge;
+        if (updatedAt != null && DateTime.now().difference(updatedAt) < maxAge) continue;
+        try {
+          // _refresh, not refreshSubscription: the latter reports failures to the
+          // user, which for a refresh nobody asked for means an error snackbar on
+          // launch every time the device happens to be offline.
+          if (await _refresh(subscription, save: false)) changed = true;
+        } catch (_) {
+          // Deliberately silent; see above.
+        }
       }
+    } finally {
+      _autoRefreshing = false;
+      // One save for the lot rather than one per subscription.
+      if (changed && !_disposed && generation == _profileGeneration) await _persist();
     }
   }
 
@@ -1240,11 +1450,13 @@ class TunnelController extends ChangeNotifier {
     }
   }
 
-  /// A refresh succeeds only when the new servers have also been saved.
-  Future<bool> _refresh(Subscription subscription) async {
+  /// A refresh succeeds only when the new servers have also been saved, or with [save]
+  /// off, are in place for the caller to save.
+  Future<bool> _refresh(Subscription subscription, {bool save = true}) async {
     final generation = _profileGeneration;
+    final hwid = _data.subscriptions.where((s) => s.id == subscription.id).firstOrNull?.hwid;
     final result = await SubscriptionFetcher(allowInsecure: _data.insecureDownloads)
-        .fetch(subscription.url, subscriptionId: subscription.id);
+        .fetch(subscription.url, subscriptionId: subscription.id, hwid: hwid);
     // Removed while it was being fetched. Its servers would come back belonging to a
     // subscription that no longer exists, with nothing left to remove them by.
     if (generation != _profileGeneration) return false;
@@ -1258,17 +1470,34 @@ class TunnelController extends ChangeNotifier {
       subscriptions: _data.subscriptions
           .map(
             (s) => s.id == subscription.id
-                ? s.copyWith(
-                    updatedAt: DateTime.now(),
-                    // Keep the previous figures when a provider reports nothing,
-                    // rather than blanking a reading the user could still use.
-                    usage: result.usage.isEmpty ? s.usage : result.usage,
-                  )
+                ? s
+                      .copyWith(
+                        // A name still the address is one nobody chose, so the
+                        // provider's own wins over it.
+                        name: s.name == Uri.tryParse(s.url)?.host ? result.title : null,
+                        updatedAt: DateTime.now(),
+                        // Keep the previous figures when a provider reports nothing,
+                        // rather than blanking a reading the user could still use.
+                        usage: result.usage.isEmpty ? s.usage : result.usage,
+                        updateInterval: result.interval,
+                      )
+                      .withProviderInfo(supportUrl: result.supportUrl, announce: result.announce)
                 : s,
           )
           .toList(),
     );
-    return _persist();
+    return save ? _persist() : true;
+  }
+
+  /// Turns the device ID for one subscription on or off, then refreshes it, since
+  /// a panel that wants one usually refused the last fetch for the lack of it.
+  Future<bool> setSubscriptionHwid(Subscription subscription, bool on) async {
+    final at = _data.subscriptions.indexWhere((s) => s.id == subscription.id);
+    if (at < 0) return false;
+    final updated = _data.subscriptions[at].withHwid(on);
+    _data = _data.copyWith(subscriptions: [..._data.subscriptions]..[at] = updated);
+    if (!await _persist()) return false;
+    return on ? refreshSubscription(updated) : true;
   }
 
   Future<void> removeSubscription(Subscription subscription) async {
@@ -1308,6 +1537,77 @@ class TunnelController extends ChangeNotifier {
   ///
   /// Returns -1 when the server was not in the list, which happens if the row was
   /// tapped twice before the first removal settled.
+  /// Whether [name] can be given to [server]: its own name, or one no other server
+  /// and no generated outbound has.
+  bool nameIsFree(String name, Outbound server) {
+    final tag = name.trim();
+    if (tag.isEmpty || tag == server.tag) return true;
+    return !Outbound.reservedTags.contains(tag) && !_data.servers.any((s) => s.tag == tag);
+  }
+
+  /// Saves an edit of one server: a new [name], and, when [source] is given, its
+  /// outbound as sing-box JSON. A new outbound is checked by the core first, as an
+  /// added one is, so an edit cannot leave a server that stops the tunnel starting.
+  ///
+  /// Edited JSON drops the share link, which no longer describes the server, and
+  /// anything the link's parser had found unusable: the core has just accepted it.
+  Future<bool> editServer(Outbound original, {required String name, String? source}) async {
+    final index = _data.servers.indexWhere((s) => s.tag == original.tag);
+    if (index < 0 || !nameIsFree(name, original)) return false;
+    final tag = name.trim().isEmpty ? original.tag : name.trim();
+    var edited = original.copyWith(tag: tag);
+    if (source != null) {
+      final Outbound parsed;
+      try {
+        parsed = CustomOutbound.parse(source, name: tag);
+      } on FormatException catch (e) {
+        _fail(e);
+        return false;
+      }
+      edited = Outbound(
+        tag: tag,
+        type: parsed.type,
+        json: parsed.json,
+        subscriptionId: original.subscriptionId,
+        chain: original.chain,
+      );
+      try {
+        final error = await _channel.validateConfig(
+          _settings.build(edited, servers: [edited], ruleSetPaths: _ruleSetPaths),
+        );
+        if (error != null) {
+          _fail(ActionError(ActionErrorKind.configRejected, detail: error));
+          return false;
+        }
+      } on TunnelException catch (e) {
+        _fail(e);
+        return false;
+      }
+    }
+    // Looked up again: the list may have changed while the core was checking.
+    final at = _data.servers.indexWhere((s) => s.tag == original.tag);
+    if (at < 0 || !nameIsFree(tag, original)) return false;
+    if (tag != original.tag && (_appliedServers?.any((s) => s.tag == original.tag) ?? false)) {
+      _appliedServerRenamed = true;
+    }
+    _data = _data.copyWith(
+      servers: [..._data.servers]..[at] = edited,
+      selectedTag: _data.selectedTag == original.tag ? tag : _data.selectedTag,
+    );
+    await _persist();
+    if (tag != original.tag) {
+      // Totals are kept by name. Left under the old one, they would reattach to the
+      // next server given it, so the renamed server's count starts again instead.
+      _serverUsage = {..._serverUsage}..remove(original.tag);
+      try {
+        await _channel.forgetServerUsage(original.tag);
+      } on TunnelException {
+        // As in removeServer: nothing running to tell.
+      }
+    }
+    return true;
+  }
+
   Future<int> removeServer(Outbound server) async {
     final index = _data.servers.indexWhere((s) => s.tag == server.tag);
     if (index < 0) return -1;
@@ -1510,12 +1810,31 @@ class TunnelController extends ChangeNotifier {
     if (enabled) await refreshRuleSets();
   }
 
+  /// Asks once more, through the tunnel, for rule sets the running config had to go
+  /// without. Where the network blocks the list's host, the tunnel is the only way
+  /// to reach it, and without this a preset stayed off with nothing on screen.
+  ///
+  /// Runs once per connect, when both the start has returned and the tunnel reports
+  /// started, whichever is last. A list that lands asks for a reconnect.
+  Future<void> _retryMissingRuleSets() async {
+    final applied = _appliedRuleSets;
+    if (applied == null || !_status.stage.isActive || _ruleSetRetryFor == _attempt) return;
+    if (!appIsTunnelled || routing.activePresets.every((p) => applied.contains(p.id))) return;
+    _ruleSetRetryFor = _attempt;
+    // A download begun before the tunnel came up is bound to the network beneath it,
+    // and joining it would only repeat that failure.
+    await RuleSetStore.instance.settled();
+    if (_disposed || !_status.stage.isActive) return;
+    // Said once already, at connect.
+    await refreshRuleSets(report: false);
+  }
+
   /// Downloads any rule sets that are missing or stale.
   ///
   /// Done here rather than by sing-box because a failed *initial* remote fetch
   /// aborts service start outright: an unreachable GitHub would mean the tunnel
   /// refuses to come up at all, instead of simply routing without that list.
-  Future<void> refreshRuleSets({bool force = false, Duration? within}) async {
+  Future<void> refreshRuleSets({bool force = false, Duration? within, bool report = true}) async {
     final presets = routing.activePresets;
     if (presets.isEmpty) {
       _ruleSetPaths = const {};
@@ -1535,7 +1854,7 @@ class TunnelController extends ChangeNotifier {
         allowInsecure: _data.insecureDownloads,
       );
       _ruleSetPaths = await RuleSetStore.instance.localPaths(presets);
-      if (_unavailablePresets.isNotEmpty) {
+      if (report && _unavailablePresets.isNotEmpty) {
         _fail(
           ActionError(
             ActionErrorKind.ruleSetsUnavailable,

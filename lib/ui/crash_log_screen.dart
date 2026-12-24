@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../core/crash_log.dart';
 import '../l10n/app_localizations.dart';
 import 'app_shell.dart';
+import 'confirm.dart';
 
 /// The crash log, as recorded on this device.
 ///
@@ -81,6 +82,10 @@ class _CrashLogScreenState extends State<CrashLogScreen> {
   }
 
   Future<void> _clear() async {
+    final l10n = AppLocalizations.of(context);
+    if (!await confirmRisk(context, title: l10n.crashLogClearTitle, action: l10n.actionClear)) {
+      return;
+    }
     await CrashLog.instance.clear();
     if (!mounted) return;
     setState(() => _log = CrashLog.instance.read());

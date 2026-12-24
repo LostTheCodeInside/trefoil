@@ -209,6 +209,13 @@ func Start(
 		dev.Close()
 		return err
 	}
+	// Only now may the device send anything: see settings.uapi.
+	if settings.endpoint.IsValid() {
+		if err := dev.IpcSet(settings.peerUpdate(settings.endpoint)); err != nil {
+			dev.Close()
+			return fmt.Errorf("configure the peer: %w", err)
+		}
+	}
 
 	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort)))
 	if err != nil {
@@ -258,12 +265,7 @@ func resolveEndpoint(
 			return
 		}
 		if err == nil {
-			// update_only: a device being closed has already dropped its peers, and
-			// without it this would add one back.
-			err = dev.IpcSet(fmt.Sprintf(
-				"public_key=%s\nupdate_only=true\nendpoint=%s\n",
-				settings.peerKey, netip.AddrPortFrom(addr, settings.endpointPort),
-			))
+			err = dev.IpcSet(settings.peerUpdate(netip.AddrPortFrom(addr, settings.endpointPort)))
 		}
 		if err == nil {
 			return
@@ -440,7 +442,11 @@ func (s *socksServer) forget(conn net.Conn, entry *list.Element) {
 func (s *socksServer) relay(ctx context.Context, conn net.Conn, entry *list.Element) {
 	defer s.forget(conn, entry)
 	_ = conn.SetDeadline(time.Now().Add(handshakeTimeout))
-	h := &client{handler: s.handler, admitted: func() { s.admitted(conn, entry) }}
+	h := &client{
+		handler:  s.handler,
+		admitted: func() { s.admitted(conn, entry) },
+		owner:    M.AddrPortFromNet(conn.RemoteAddr()).Addr().Unmap(),
+	}
 	_ = socks.HandleConnectionEx(
 		ctx, conn, std_bufio.NewReader(conn),
 		s.authenticator, h, h, udpTimeout,
@@ -463,6 +469,9 @@ func (s *socksServer) close() {
 type client struct {
 	*handler
 	admitted func()
+	// The address the connection came from, the only one its UDP association takes
+	// datagrams from.
+	owner netip.Addr
 }
 
 func (c *client) NewConnectionEx(
@@ -480,7 +489,70 @@ func (c *client) ListenPacket(
 	listenConfig net.ListenConfig, ctx context.Context, network string, address string,
 ) (net.PacketConn, error) {
 	c.admitted()
-	return c.handler.ListenPacket(listenConfig, ctx, network, address)
+	packets, err := c.handler.ListenPacket(listenConfig, ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return &association{PacketConn: packets, owner: c.owner}, nil
+}
+
+// association is the UDP socket of one SOCKS association, held to the client that
+// asked for it.
+//
+// SOCKS5 does not authenticate datagrams. The username and password guard the TCP
+// connection, and the UDP socket it opens takes packets from anyone who finds its
+// port. Any app on the phone may send to loopback, and trying every port takes a
+// couple of seconds, so an app with no credentials could send through the tunnel,
+// learn the exit address, and, because replies go to whoever sent last, take the
+// replies meant for sing-box.
+//
+// So the first datagram from the client's own address claims the socket, and from
+// then on anything from another address is dropped and nothing is written to one.
+// Whoever claims it has to do so in the moment between the reply that names the port
+// and the client's first datagram, which sing-box sends straight away.
+type association struct {
+	net.PacketConn
+	owner netip.Addr
+
+	mu   sync.Mutex
+	peer netip.AddrPort
+}
+
+func (a *association) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		n, addr, err := a.PacketConn.ReadFrom(p)
+		if err != nil || a.admit(addr) {
+			return n, addr, err
+		}
+	}
+}
+
+func (a *association) admit(addr net.Addr) bool {
+	from := M.AddrPortFromNet(addr)
+	from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.peer.IsValid() {
+		if from.Addr() != a.owner {
+			return false
+		}
+		a.peer = from
+	}
+	return from == a.peer
+}
+
+func (a *association) WriteTo(p []byte, addr net.Addr) (int, error) {
+	to := M.AddrPortFromNet(addr)
+	to = netip.AddrPortFrom(to.Addr().Unmap(), to.Port())
+	a.mu.Lock()
+	peer := a.peer
+	a.mu.Unlock()
+	if !peer.IsValid() || to != peer {
+		// As a datagram to nobody would be: gone, and not an error that ends the
+		// association for the client it belongs to.
+		return len(p), nil
+	}
+	return a.PacketConn.WriteTo(p, addr)
 }
 
 // handler carries what SOCKS5 accepts into the userspace tunnel.
@@ -635,13 +707,33 @@ type settings struct {
 	addresses []netip.Addr
 	dns       []netip.Addr
 	mtu       int
-	uapi      string
-	// Set when the endpoint is a name rather than an address, in which case uapi
-	// carries no endpoint and the peer is given one once the name has been looked up.
+	// Everything but where the peer is and how often to ping it. Those two come later,
+	// in peerUpdate, once the device's sockets have been protected: either one lets
+	// the device send to the peer, and anything sent before protect() goes into the
+	// tunnel the device is about to replace.
+	uapi string
+	// The peer's address when the config gives one. Invalid when the endpoint is a
+	// name, which endpointHost then holds until it has been looked up.
+	endpoint     netip.AddrPort
 	endpointHost string
 	endpointPort uint16
+	// PersistentKeepalive as UAPI takes it (seconds, or a lo-hi range), empty when off.
+	keepalive string
 	// The peer's public key as UAPI spells it, to name the peer by.
 	peerKey string
+}
+
+// peerUpdate gives the peer its endpoint and, with it, its keepalive. Set together so
+// the first keepalive goes out as soon as there is somewhere to send it.
+//
+// update_only: a device being closed has already dropped its peers, and without it
+// this would add one back.
+func (s *settings) peerUpdate(endpoint netip.AddrPort) string {
+	update := fmt.Sprintf("public_key=%s\nupdate_only=true\nendpoint=%s\n", s.peerKey, endpoint)
+	if s.keepalive != "" {
+		update += "persistent_keepalive_interval=" + s.keepalive + "\n"
+	}
+	return update
 }
 
 // Interface keys that pass through to UAPI unchanged, under a different spelling.
@@ -761,7 +853,7 @@ func parseConf(conf string) (*settings, error) {
 		return nil, fmt.Errorf("the config has no Endpoint")
 	}
 	if address, err := netip.ParseAddrPort(endpoint); err == nil {
-		fmt.Fprintf(&uapi, "endpoint=%s\n", address)
+		out.endpoint = address
 	} else {
 		host, portText, err := net.SplitHostPort(endpoint)
 		if err != nil {
@@ -774,8 +866,18 @@ func parseConf(conf string) (*settings, error) {
 		out.endpointHost, out.endpointPort = host, uint16(port)
 	}
 
-	if keepalive := strings.TrimSpace(peer["persistentkeepalive"]); keepalive != "" {
-		fmt.Fprintf(&uapi, "persistent_keepalive_interval=%s\n", keepalive)
+	// Checked here rather than left to UAPI: it is sent after the device is up, and
+	// for a named endpoint only once the name resolves, where a bad value would read
+	// as a lookup that keeps failing. "off" is how wg-quick spells 0.
+	if keepalive := strings.TrimSpace(peer["persistentkeepalive"]); keepalive != "" &&
+		!strings.EqualFold(keepalive, "off") {
+		var seconds device.UintRange
+		if err := seconds.FromString(keepalive); err != nil {
+			return nil, fmt.Errorf("PersistentKeepalive %q is not a number of seconds", keepalive)
+		}
+		if !seconds.IsZero() {
+			out.keepalive = keepalive
+		}
 	}
 	allowed := strings.TrimSpace(peer["allowedips"])
 	if allowed == "" {

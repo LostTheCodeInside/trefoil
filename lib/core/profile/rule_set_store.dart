@@ -80,6 +80,13 @@ class RuleSetStore {
     final pending = <Future<void>>[];
     for (final preset in presets) {
       final file = await fileFor(preset);
+      // One that is not a rule set was saved before downloads were checked. Kept, it
+      // would count as fresh for a week and fail every connect in that time.
+      if (file.existsSync() && !_isRuleSet(file)) {
+        try {
+          file.deleteSync();
+        } on FileSystemException catch (_) {}
+      }
       final age = file.existsSync() ? DateTime.now().difference(file.lastModifiedSync()) : null;
       final fresh = age != null && age < refreshAfter;
       if (fresh && !force) continue;
@@ -108,9 +115,39 @@ class RuleSetStore {
     // that was already there counts as available even if its refresh failed.
     final failed = <RuleSetPreset>[];
     for (final preset in presets) {
-      if (!(await fileFor(preset)).existsSync()) failed.add(preset);
+      final file = await fileFor(preset);
+      if (!file.existsSync() || !_isRuleSet(file)) failed.add(preset);
     }
     return failed;
+  }
+
+  /// The newest rule-set format the bundled sing-box reads (`RuleSetVersionCurrent`).
+  /// Raise it with sing-box; a newer file than this is refused by the core.
+  static const maxVersion = 5;
+
+  /// Whether [file] starts the way a rule set sing-box can read does: `SRS` and a
+  /// version it knows.
+  ///
+  /// sing-box refuses the whole config over one rule set it cannot read, and a 200 is
+  /// no proof of one: captive portals, block pages and mirrors that answer every path
+  /// with their front page all send one.
+  static bool _isRuleSet(File file) {
+    try {
+      final raf = file.openSync();
+      try {
+        final head = raf.readSync(4);
+        return head.length == 4 &&
+            head[0] == 0x53 &&
+            head[1] == 0x52 &&
+            head[2] == 0x53 &&
+            head[3] >= 1 &&
+            head[3] <= maxVersion;
+      } finally {
+        raf.closeSync();
+      }
+    } on FileSystemException catch (_) {
+      return false;
+    }
   }
 
   /// Downloads under way, by what they fetch and where it goes.
@@ -120,6 +157,10 @@ class RuleSetStore {
   final Map<String, Future<void>> _downloads = {};
 
   int _attempts = 0;
+
+  /// Done once every download in flight now has finished, however it ended.
+  Future<void> settled() =>
+      Future.wait([for (final download in _downloads.values) download.catchError((Object _) {})]);
 
   Future<void> _download(String url, File target, {bool allowInsecure = false}) {
     final key = '$url $allowInsecure ${target.path}';
@@ -145,7 +186,7 @@ class RuleSetStore {
         throw HttpException('HTTP ${response.statusCode} for $url');
       }
       await _receive(response, temp, url).timeout(_timeout);
-      if (temp.lengthSync() == 0) throw const HttpException('empty rule set');
+      if (!_isRuleSet(temp)) throw HttpException('$url did not send a rule set');
       await temp.rename(target.path);
     } catch (_) {
       // Leaving the partial file behind would have it retried as a complete one

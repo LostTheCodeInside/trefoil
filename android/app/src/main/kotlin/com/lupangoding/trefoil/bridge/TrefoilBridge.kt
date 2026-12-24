@@ -336,6 +336,8 @@ class TrefoilBridge(private val activity: Activity, messenger: BinaryMessenger) 
     private fun syncConnectionsClient() {
         val wanted = visible && (connectionSink != null || trafficSink != null) &&
             ServiceState.current.stage == TunnelStage.STARTED
+        // The meter alone needs the totals, not the list.
+        connectionsClient.snapshotsWanted = connectionSink != null
         if (wanted) connectionsClient.start() else connectionsClient.stop()
     }
 
@@ -477,14 +479,21 @@ class TrefoilBridge(private val activity: Activity, messenger: BinaryMessenger) 
             }
             "alwaysOn" -> result.success(AlwaysOn.status(activity))
             "openVpnSettings" -> result.success(openVpnSettings())
+            "openLink" -> result.success(openLink(args as? String ?: ""))
             "autoStart" -> result.success(AutoStart.isEnabled(activity))
             "setAutoStart" -> {
                 AutoStart.setEnabled(activity, args as? Boolean ?: false)
                 result.success(null)
             }
             "setMode" -> answer(result) { coreClient.setClashMode(args as? String ?: "Rule") }
-            "forgetServerUsage" -> {
-                (args as? String)?.takeIf { it.isNotEmpty() }?.let { ServerUsage.forget(activity, it) }
+            // A file read and an fsync, under a lock the core's thread takes on every
+            // traffic report: not on the main thread.
+            "forgetServerUsage" -> scope.launch {
+                (args as? String)?.takeIf { it.isNotEmpty() }?.let { tag ->
+                    withContext(Dispatchers.IO) {
+                        runCatching { ServerUsage.forget(activity, tag) }
+                    }
+                }
                 result.success(null)
             }
             "urlTest" -> {
@@ -585,6 +594,20 @@ class TrefoilBridge(private val activity: Activity, messenger: BinaryMessenger) 
         // Absent on a few vendor builds; the top-level settings still get them there.
         val fallback = Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return runCatching { activity.startActivity(fallback) }.isSuccess
+    }
+
+    /**
+     * Opens a link a subscription provider gave. Only web and Telegram links, and
+     * only in an app that declares itself safe to open them from a browser: the
+     * address comes from a server, not from the user.
+     */
+    private fun openLink(link: String): Boolean {
+        val uri = runCatching { Uri.parse(link) }.getOrNull() ?: return false
+        if (uri.scheme?.lowercase() !in setOf("https", "http", "tg")) return false
+        val intent = Intent(Intent.ACTION_VIEW, uri)
+            .addCategory(Intent.CATEGORY_BROWSABLE)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching { activity.startActivity(intent) }.isSuccess
     }
 
     /**

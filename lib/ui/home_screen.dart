@@ -10,20 +10,67 @@ import '../core/tunnel_status.dart';
 import '../l10n/app_localizations.dart';
 import 'l10n_ext.dart';
 import '../main.dart';
-import 'app_shell.dart';
 import 'motion.dart';
 import 'chips.dart';
 import 'connect_button.dart';
 import 'error_text.dart';
 import 'speed_chart.dart';
+import 'logs_screen.dart';
+import 'route_map.dart';
+import 'speed_test_sheet.dart';
 import 'word_safe_segments.dart';
+import 'word_safe_text.dart';
 
-/// The connect screen: one control, and enough feedback to tell whether it worked.
-class HomeScreen extends StatelessWidget {
+/// Home keeps the connection controls visible as the traffic chart expands.
+class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key, required this.onAddServer});
-
-  /// Switches to the server list. Owned by the shell, which holds the tab index.
   final VoidCallback onAddServer;
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  bool _expanded = false;
+  final _traffic = GlobalKey();
+  Timer? _scrollDelay;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!TunnelScope.of(context).status.stage.isActive) {
+      _scrollDelay?.cancel();
+      _expanded = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _scrollDelay?.cancel();
+    super.dispose();
+  }
+
+  void _toggle() {
+    _scrollDelay?.cancel();
+    setState(() => _expanded = !_expanded);
+    if (_expanded) {
+      final duration = MediaQuery.disableAnimationsOf(context)
+          ? Duration.zero
+          : const Duration(milliseconds: 300);
+      _scrollDelay = Timer(duration, () {
+        if (!mounted || !_expanded) return;
+        final target = _traffic.currentContext;
+        if (target != null && target.mounted) {
+          Scrollable.ensureVisible(
+            target,
+            duration: duration,
+            curve: Curves.easeOutCubic,
+            alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+          );
+        }
+      });
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -31,65 +78,166 @@ class HomeScreen extends StatelessWidget {
     final l10n = AppLocalizations.of(context);
     final status = controller.status;
     final selected = controller.selected;
-
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final motion = !MediaQuery.disableAnimationsOf(context);
+    final open = _expanded && status.stage.isActive;
     return Scaffold(
-      appBar: AppBar(title: Text(l10n.appTitle)),
-      body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 420),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  ConnectButton(
-                    status: status,
-                    enabled: controller.canToggle,
-                    stalled: controller.health == TunnelHealth.stalled,
-                    // With no servers the button would otherwise be dead: tapping it
-                    // does nothing and nothing says why. Better to let it explain
-                    // itself and point at the fix.
-                    onEmpty: controller.servers.isEmpty ? () => _promptForServer(context) : null,
-                  ),
-                  const SizedBox(height: 16),
-                  _StatusLine(status: status),
-                  const SizedBox(height: 4),
-                  Text(
-                    selected?.tag ??
-                        (controller.servers.isEmpty ? l10n.noServersYet : l10n.noServerSelected),
-                    style: Theme.of(context).textTheme.bodyMedium
-                        ?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
-                    textAlign: TextAlign.center,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  if (selected != null) _Facts(server: selected),
-                  _Health(connected: status.stage.isActive),
-                  if (selected != null && !selected.isUsable) ...[
-                    const SizedBox(height: 16),
-                    _ErrorCard(
-                      message: l10n.serverUnusable(describeProblem(l10n, selected.problem!)),
-                    ),
-                  ] else if (status.error != null && !status.stage.isActive) ...[
-                    const SizedBox(height: 16),
-                    _ErrorCard(message: status.error!),
-                  ],
-                  if (controller.mode != null) ...[
-                    const SizedBox(height: 20),
-                    _ModeSelector(mode: controller.mode!),
-                  ],
-                  const SizedBox(height: 24),
-                  const SpeedChart(),
-                  const SizedBox(height: 12),
-                  const _TrafficPanel(),
-                ],
+      appBar: AppBar(
+        backgroundColor: scheme.surface,
+        titleSpacing: 20,
+        title: Row(
+          children: [
+            Icon(Icons.shield_rounded, color: scheme.primary, size: 27),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(
+                l10n.appTitle,
+                style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
               ),
             ),
+          ],
+        ),
+        actions: [
+          IconButton(
+            tooltip: l10n.speedTest,
+            icon: const Icon(Icons.speed_rounded),
+            // Like on Servers: without the tunnel it would measure this phone's own
+            // line and show it under the server's name.
+            onPressed: status.stage.isActive ? () => showSpeedTest(context) : null,
           ),
+          IconButton(
+            tooltip: l10n.navLogs,
+            icon: const Icon(Icons.receipt_long_outlined),
+            onPressed: () =>
+                Navigator.of(context)
+                    .push(MaterialPageRoute<void>(builder: (_) => const LogsScreen())),
+          ),
+          const SizedBox(width: 8),
+        ],
+      ),
+      body: SafeArea(
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final warning =
+                controller.health == TunnelHealth.stalled ||
+                selected?.isUsable == false ||
+                status.error != null;
+            final mapHeight =
+                (constraints.maxHeight -
+                        (open ? 560 : 414) +
+                        (controller.mode == null ? 60 : 0) +
+                        (status.stage.isActive ? 0 : 112) -
+                        // Every warning card carries a row of actions.
+                        (warning ? 174 : 0) -
+                        (controller.servers.isEmpty ? 56 : 0))
+                    .clamp(112.0, 380.0);
+            return SingleChildScrollView(
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 560),
+                  child: Column(
+                    children: [
+                      AnimatedContainer(
+                        curve: Curves.easeOutCubic,
+                        duration: motion ? const Duration(milliseconds: 280) : Duration.zero,
+                        height: mapHeight,
+                        child: const RouteMap(),
+                      ),
+                      Container(
+                        decoration: BoxDecoration(
+                          color: scheme.surfaceContainerLow,
+                          borderRadius: const BorderRadius.vertical(top: Radius.circular(30)),
+                        ),
+                        padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
+                        child: Column(
+                          children: [
+                            Row(
+                              children: [
+                                Expanded(child: _StatusLine(status: status)),
+                                ConnectButton(
+                                  status: status,
+                                  enabled: controller.canToggle,
+                                  stalled: controller.health == TunnelHealth.stalled,
+                                  onEmpty: controller.servers.isEmpty
+                                      ? () => _promptForServer(context)
+                                      : null,
+                                ),
+                              ],
+                            ),
+                            _Health(connected: status.stage.isActive),
+                            if (selected != null && !selected.isUsable) ...[
+                              const SizedBox(height: 12),
+                              _ErrorCard(
+                                title: l10n.serverUnusable(
+                                  describeProblem(l10n, selected.problem!),
+                                ),
+                                server: selected,
+                              ),
+                            ] else if (status.error != null && !status.stage.isActive) ...[
+                              const SizedBox(height: 12),
+                              _ErrorCard.report(status.error!, server: selected),
+                            ],
+                            const SizedBox(height: 14),
+                            _ServerCard(server: selected, onAdd: widget.onAddServer),
+                            // A first run has nothing to connect to. Most people
+                            // arrive with a link already copied.
+                            if (controller.servers.isEmpty) ...[
+                              const SizedBox(height: 12),
+                              SizedBox(
+                                width: double.infinity,
+                                child: FilledButton.tonalIcon(
+                                  onPressed: () => _paste(context),
+                                  icon: const Icon(Icons.content_paste_rounded),
+                                  label: Text(l10n.actionPasteLink),
+                                ),
+                              ),
+                            ],
+                            if (controller.mode case final mode?) ...[
+                              const SizedBox(height: 12),
+                              _ModeSelector(mode: mode),
+                            ],
+                            // Nothing to show before a connection but dashes.
+                            if (status.stage.isActive) ...[
+                              const SizedBox(height: 18),
+                              SpeedChart(key: _traffic, expanded: open, onToggle: _toggle),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
         ),
       ),
     );
+  }
+
+  /// Adds what is on the clipboard: a subscription address, or a server link or
+  /// config. Read only on the tap, so nothing is looked at without being asked.
+  Future<void> _paste(BuildContext context) async {
+    final controller = TunnelScope.of(context);
+    final l10n = AppLocalizations.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+    final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text?.trim() ?? '';
+    if (text.isEmpty) {
+      messenger.showSnackBar(
+        SnackBar(content: Text(l10n.errorNotALink), behavior: SnackBarBehavior.floating),
+      );
+      return;
+    }
+    final address = Uri.tryParse(text);
+    final subscription =
+        !text.contains('\n') &&
+        (address?.isScheme('http') == true || address?.isScheme('https') == true);
+    if (subscription) {
+      await controller.importSubscription(name: '', url: text);
+    } else {
+      await controller.addFromLink(text);
+    }
   }
 
   void _promptForServer(BuildContext context) {
@@ -100,7 +248,7 @@ class HomeScreen extends StatelessWidget {
         behavior: SnackBarBehavior.floating,
         persist: false,
         duration: const Duration(seconds: 6),
-        action: SnackBarAction(label: l10n.actionAddServer, onPressed: onAddServer),
+        action: SnackBarAction(label: l10n.actionAddServer, onPressed: widget.onAddServer),
       ),
     );
   }
@@ -116,48 +264,219 @@ class _ModeSelector extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    return WordSafeSegments<String>(
-      labels: {
-        ConfigBuilder.modeRule: l10n.modeRule,
-        ConfigBuilder.modeGlobal: l10n.modeGlobal,
-        ConfigBuilder.modeDirect: l10n.modeDirect,
-      },
-      icons: const {
-        ConfigBuilder.modeRule: Icons.alt_route,
-        ConfigBuilder.modeGlobal: Icons.public,
-        ConfigBuilder.modeDirect: Icons.arrow_forward,
-      },
-      selected: mode,
-      onSelected: (value) {
-        final controller = TunnelScope.read(context);
-        if (controller.hapticFeedback) HapticFeedback.selectionClick();
-        controller.setMode(value);
+    final colors = Theme.of(context).colorScheme;
+    final labels = {
+      ConfigBuilder.modeRule: l10n.modeRule,
+      ConfigBuilder.modeGlobal: l10n.modeGlobal,
+      ConfigBuilder.modeDirect: l10n.modeDirect,
+    };
+    const icons = {
+      ConfigBuilder.modeRule: Icons.alt_route,
+      ConfigBuilder.modeGlobal: Icons.public,
+      ConfigBuilder.modeDirect: Icons.arrow_forward,
+    };
+    void select(String value) {
+      final controller = TunnelScope.read(context);
+      if (controller.hapticFeedback) HapticFeedback.selectionClick();
+      controller.setMode(value);
+    }
+
+    final active =
+        labels.keys.where((key) => key.toLowerCase() == mode.toLowerCase()).firstOrNull ?? mode;
+    return LayoutBuilder(
+      builder: (context, box) {
+        final style = Theme.of(context).textTheme.labelLarge!.copyWith(fontSize: 13);
+        final text = TextPainter(
+          textDirection: Directionality.of(context),
+          textScaler: MediaQuery.textScalerOf(context),
+        );
+        final segment = (box.maxWidth - 8) / labels.length;
+        bool withIcons = true, stack = false;
+        for (final label in labels.values) {
+          text.text = TextSpan(text: label, style: style);
+          text.layout();
+          if (text.width > segment - 36) withIcons = false;
+          if (text.width > segment - 12) stack = true;
+        }
+        text.dispose();
+        if (stack) {
+          return Material(
+            type: MaterialType.transparency,
+            child: WordSafeSegments<String>(
+              labels: labels,
+              icons: icons,
+              selected: active,
+              onSelected: select,
+              canStack: true,
+            ),
+          );
+        }
+        return Material(
+          borderRadius: BorderRadius.circular(28),
+          color: colors.surfaceContainer,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            child: Row(
+              children: [
+                for (final item in labels.entries)
+                  Expanded(
+                    child: Semantics(
+                      selected: item.key == active,
+                      child: TextButton(
+                        onPressed: () => select(item.key),
+                        style: TextButton.styleFrom(
+                          padding: EdgeInsets.zero,
+                          minimumSize: const Size(0, 40),
+                          textStyle: style,
+                          foregroundColor: item.key == active
+                              ? colors.onPrimary
+                              : colors.onSurfaceVariant,
+                          backgroundColor: item.key == active ? colors.primary : null,
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            if (withIcons) ...[
+                              Icon(icons[item.key], size: 17),
+                              const SizedBox(width: 6),
+                            ],
+                            Flexible(
+                              child: Text(item.value, maxLines: 1, overflow: TextOverflow.ellipsis),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
       },
     );
   }
 }
 
+/// What went wrong, and what can be done about it from here.
+///
+/// A live region, so TalkBack says it when it appears: a failed connect otherwise
+/// only changes a colour.
 class _ErrorCard extends StatelessWidget {
-  const _ErrorCard({required this.message});
+  const _ErrorCard({required this.title, required this.server}) : detail = null, report = null;
 
-  final String message;
+  /// A failure the service reported. It arrives as one sentence in the user's
+  /// language, then the core's own words after the first colon ("Could not start
+  /// the tunnel: ..."). The sentence leads; the rest goes smaller underneath, and
+  /// the whole message is what gets copied for a bug report.
+  _ErrorCard.report(String message, {required this.server})
+    : report = message,
+      title = _split(message).$1,
+      detail = _split(message).$2;
+
+  static (String, String?) _split(String message) {
+    final at = RegExp(r': |：').firstMatch(message);
+    if (at == null || at.start == 0) return (message, null);
+    final rest = message.substring(at.end).trim();
+    return (message.substring(0, at.start), rest.isEmpty ? null : rest);
+  }
+
+  final String title;
+
+  /// The core's own words, kept for searching and bug reports.
+  final String? detail;
+
+  /// The service's message as it came, when this card shows one.
+  final String? report;
+
+  /// The server it is about, for picking another.
+  final Outbound? server;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Card(
-      color: scheme.errorContainer,
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(Icons.error_outline, color: scheme.onErrorContainer, size: 20),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Text(message, style: TextStyle(color: scheme.onErrorContainer)),
-            ),
-          ],
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final l10n = AppLocalizations.of(context);
+    final controller = TunnelScope.of(context);
+    final detail = this.detail ?? '';
+    final report = this.report;
+    final action = TextButton.styleFrom(foregroundColor: scheme.onErrorContainer);
+    return Semantics(
+      liveRegion: true,
+      container: true,
+      child: Card(
+        color: scheme.errorContainer,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 8, 4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.error_outline, color: scheme.onErrorContainer, size: 20),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          title,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: scheme.onErrorContainer,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        if (detail.isNotEmpty) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            detail,
+                            maxLines: 3,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.onErrorContainer,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              Wrap(
+                alignment: WrapAlignment.end,
+                children: [
+                  if (controller.servers.length > 1)
+                    TextButton(
+                      style: action,
+                      onPressed: controller.status.stage.isBusy
+                          ? null
+                          : () => _ServerCard.choose(context, server),
+                      child: Text(l10n.actionSwitchServer),
+                    ),
+                  if (report != null) ...[
+                    TextButton(
+                      style: action,
+                      onPressed: () =>
+                          Navigator.of(context)
+                              .push(MaterialPageRoute<void>(builder: (_) => const LogsScreen())),
+                      child: Text(l10n.navLogs),
+                    ),
+                    TextButton(
+                      style: action,
+                      onPressed: () async {
+                        final messenger = ScaffoldMessenger.of(context);
+                        await Clipboard.setData(ClipboardData(text: report));
+                        messenger.showSnackBar(
+                          SnackBar(content: Text(l10n.copied), behavior: SnackBarBehavior.floating),
+                        );
+                      },
+                      child: Text(l10n.actionCopy),
+                    ),
+                  ],
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -229,58 +548,45 @@ class _StatusLineState extends State<_StatusLine> {
     final theme = Theme.of(context);
     final l10n = AppLocalizations.of(context);
     final started = widget.status.startedAtTime;
-    final style = theme.textTheme.titleMedium;
-
     final label = widget.status.stage.label(l10n);
-    if (started == null) return Text(label, style: style, textAlign: TextAlign.center);
-
-    final uptime = formatUptime(DateTime.now().difference(started));
-    final muted = style?.copyWith(color: theme.colorScheme.onSurfaceVariant);
-    // Otherwise every digit change nudges the whole line sideways, which is very
-    // visible on something that updates once a second.
-    final timeStyle = muted?.copyWith(fontFeatures: const [FontFeature.tabularFigures()]);
-    const separator = '  ·  ';
-
-    // One line when it fits, two when it does not: at the largest font sizes
-    // "Connected · 1:02:05" is wider than a small phone. The separator only means
-    // something between two things on the same line, so the stacked form drops it
-    // rather than starting the second line with a stray dot.
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final painter = TextPainter(
-          text: TextSpan(
-            children: [
-              TextSpan(text: label, style: style),
-              TextSpan(text: separator, style: muted),
-              TextSpan(text: uptime, style: timeStyle),
-            ],
-          ),
-          textDirection: Directionality.of(context),
-          textScaler: MediaQuery.textScalerOf(context),
-          maxLines: 1,
-        )..layout();
-        final fits = painter.width <= constraints.maxWidth;
-        painter.dispose();
-
-        final time = Text(uptime, style: timeStyle);
-        if (!fits) {
-          return Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(label, style: style, textAlign: TextAlign.center),
-              time,
-            ],
-          );
-        }
-        return Row(
-          mainAxisSize: MainAxisSize.min,
+    final scheme = theme.colorScheme;
+    final color = widget.status.error != null
+        ? scheme.error
+        : widget.status.stage.isActive
+        ? scheme.primary
+        : scheme.outline;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
           children: [
-            Text(label, style: style),
-            Text(separator, style: muted),
-            time,
+            Icon(Icons.circle, size: 10, color: color),
+            const SizedBox(width: 8),
+            // Shares the row with the connect button: at the largest font sizes
+            // "Tersambung" no longer fits whole and would be split mid-word.
+            Flexible(
+              child: WordSafeText(
+                label,
+                style: theme.textTheme.headlineSmall?.copyWith(
+                  fontWeight: FontWeight.bold,
+                  letterSpacing: -.45,
+                ),
+              ),
+            ),
           ],
-        );
-      },
+        ),
+        if (started != null)
+          Padding(
+            padding: const EdgeInsetsDirectional.only(start: 18, top: 3),
+            child: Text(
+              formatUptime(DateTime.now().difference(started)),
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: scheme.onSurfaceVariant,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+      ],
     );
   }
 }
@@ -419,6 +725,24 @@ class _HealthState extends State<_Health> {
                         ),
                       ),
                     ],
+                    // The body names two ways out; both are one tap away here.
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      children: [
+                        FilledButton.tonal(
+                          onPressed: controller.canToggle ? controller.reconnect : null,
+                          child: Text(l10n.actionReconnect),
+                        ),
+                        if (controller.servers.length > 1)
+                          TextButton(
+                            style: TextButton.styleFrom(foregroundColor: scheme.onErrorContainer),
+                            onPressed: () => _ServerCard.choose(context, controller.selected),
+                            child: Text(l10n.actionSwitchServer),
+                          ),
+                      ],
+                    ),
                   ],
                 ),
               ),
@@ -430,281 +754,156 @@ class _HealthState extends State<_Health> {
   }
 }
 
-/// What is known about the server currently in use.
-///
-/// Three facts that each used to want a line of their own: which protocol carries the
-/// traffic, how far away the server measured, and the address the outside world sees.
-/// As pills they fit on one row and survive being glanced at, which is what actually
-/// happens on this screen.
-class _Facts extends StatelessWidget {
-  const _Facts({required this.server});
+class _ServerCard extends StatelessWidget {
+  const _ServerCard({required this.server, required this.onAdd});
+  final Outbound? server;
+  final VoidCallback onAdd;
 
-  final Outbound server;
+  Future<void> _choose(BuildContext context) => choose(context, server);
 
-  @override
-  Widget build(BuildContext context) {
-    final controller = TunnelScope.read(context);
-    final scheme = Theme.of(context).colorScheme;
-
-    return Padding(
-      padding: const EdgeInsets.only(top: 10),
-      // Both sources are outside the controller's own notifications: latency arrives
-      // with a group report and the exit address with a lookup, and neither should
-      // rebuild the whole screen.
-      child: VisibleListenableBuilder(
-        listenable: controller.groupsChanged,
-        builder: (context) => ValueListenableBuilder<ExitIp?>(
-          valueListenable: controller.exitIp,
-          builder: (context, exit, _) {
-            final measured = controller.latency[server.tag];
-            return Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              alignment: WrapAlignment.center,
-              children: [
-                InfoChip(icon: Icons.lan_outlined, label: server.displayType.toUpperCase()),
-                if (measured != null && measured.isMeasured)
-                  InfoChip(
-                    icon: Icons.speed,
-                    label: measured.isReachable
-                        ? '${measured.delayMs} ms'
-                        : AppLocalizations.of(context).latencyTimeout,
-                    color: measured.isReachable
-                        ? latencyColor(scheme, measured.delayMs)
-                        : scheme.error,
-                  ),
-                if (exit != null) InfoChip(icon: Icons.public, label: exit.label),
-              ],
-            );
-          },
-        ),
-      ),
-    );
-  }
-}
-
-/// The one part of the app that redraws every second.
-///
-/// It listens to the controller's telemetry notifier rather than to the controller
-/// itself, so a counter ticking over repaints these two cards and nothing else.
-///
-/// The headline figures come from the core's aggregate counters, which carry no
-/// breakdown by outbound at all. The proxy/direct split underneath is summed from
-/// the per-connection byte deltas instead — the only place that attribution exists.
-/// Both are read from the same traffic manager inside the core, so they track each
-/// other closely; the split can run a little behind on a connection that closed
-/// mid-second, which is why the headline is not derived from it.
-class _TrafficPanel extends StatefulWidget {
-  const _TrafficPanel();
-
-  @override
-  State<_TrafficPanel> createState() => _TrafficPanelState();
-}
-
-class _TrafficPanelState extends State<_TrafficPanel> {
-  StreamSubscription<TrafficSplit>? _subscription;
-  late final AppLifecycleListener _lifecycle;
-  TrafficSplit? _split;
-
-  @override
-  void initState() {
-    super.initState();
-    // Subscribing makes the core report every connection's byte count, which is the
-    // chattiest thing it publishes. It must not keep doing that for a screen the
-    // user has switched away from -- the tunnel is expected to run for hours with
-    // the app in the background.
-    _lifecycle = AppLifecycleListener(onResume: _listen, onPause: _stop);
-    _listen();
-  }
-
-  void _listen() {
-    _subscription ??= TunnelScope.read(context).channel.trafficSplit.listen(
-      (value) {
-        if (mounted) setState(() => _split = value);
-      },
-      // No breakdown is an ordinary state -- the tunnel is down, or this is not
-      // Android. The headline counters are unaffected.
-      onError: (Object _) {
-        if (mounted) setState(() => _split = null);
-      },
-    );
-  }
-
-  void _stop() {
-    _subscription?.cancel();
-    _subscription = null;
-    if (mounted) setState(() => _split = null);
-  }
-
-  @override
-  void dispose() {
-    _lifecycle.dispose();
-    _subscription?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final l10n = AppLocalizations.of(context);
-    final telemetry = TunnelScope.read(context).telemetry;
-    return VisibleListenableBuilder(
-      listenable: telemetry,
-      builder: (context) {
-        final status = telemetry.value;
-        // The counters are meaningless until the core reports a traffic source, so
-        // the panel shows dashes rather than a convincing-looking zero.
-        final available = status.trafficAvailable;
-        // Shown only once a reading has actually arrived. Rendering zeros before
-        // then would claim an attribution nothing has measured yet.
-        final split = available ? _split : null;
-        return Row(
+  /// The server sheet, also offered by the stalled warning.
+  static Future<void> choose(BuildContext context, Outbound? server) async {
+    final c = TunnelScope.read(context);
+    final l = AppLocalizations.of(context);
+    final options = c.servers;
+    final choice = await showModalBottomSheet<Outbound>(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Expanded(
-              child: _Stat(
-                icon: Icons.south_east,
-                label: l10n.download,
-                value: available ? '${formatBytes(status.downlink)}/s' : null,
-                total: available ? formatBytes(status.downlinkTotal) : null,
-                proxy: split == null ? null : '${formatBytes(split.proxyDown)}/s',
-                direct: split == null ? null : '${formatBytes(split.directDown)}/s',
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _Stat(
-                icon: Icons.north_east,
-                label: l10n.upload,
-                value: available ? '${formatBytes(status.uplink)}/s' : null,
-                total: available ? formatBytes(status.uplinkTotal) : null,
-                proxy: split == null ? null : '${formatBytes(split.proxyUp)}/s',
-                direct: split == null ? null : '${formatBytes(split.directUp)}/s',
+            ListTile(title: Text(l.navServers, style: Theme.of(context).textTheme.titleLarge)),
+            Flexible(
+              child: ListView.builder(
+                shrinkWrap: true,
+                itemCount: options.length,
+                itemBuilder: (context, i) {
+                  final option = options[i];
+                  final selected = option.tag == (c.activeTag ?? server?.tag);
+                  return ListTile(
+                    selected: selected,
+                    leading: Icon(selected ? Icons.check_circle_rounded : Icons.dns_outlined),
+                    title: Text(option.tag, maxLines: 2, overflow: TextOverflow.ellipsis),
+                    subtitle: Text(option.displayType.toUpperCase()),
+                    trailing: c.latency[option.tag] == null
+                        ? null
+                        : LatencyChip(item: c.latency[option.tag]!),
+                    onTap: () => Navigator.pop(context, option),
+                  );
+                },
               ),
             ),
           ],
-        );
-      },
-    );
-  }
-}
-
-class _Stat extends StatelessWidget {
-  const _Stat({
-    required this.icon,
-    required this.label,
-    required this.value,
-    this.total,
-    this.proxy,
-    this.direct,
-  });
-
-  final IconData icon;
-  final String label;
-
-  /// The rate, or null before the core has reported one.
-  final String? value;
-  final String? total;
-
-  /// Formatted rates for the two halves, or null when no breakdown is available.
-  /// Always supplied together.
-  final String? proxy;
-  final String? direct;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final l10n = AppLocalizations.of(context);
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-        // One card is one fact, so a screen reader should say it in one breath:
-        // "Download, 1.2 MB/s, proxy 1.0 MB/s, direct 200 KB/s, total 5 GB". Left
-        // unmerged it becomes four separate stops, and the figures arrive with
-        // nothing attached to say which is which.
-        child: MergeSemantics(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Icon(icon, size: 16, color: theme.colorScheme.onSurfaceVariant),
-                  const SizedBox(width: 6),
-                  // Flexible, because the card is half the screen minus its padding --
-                  // about 110dp on a 360dp phone -- and the label has to survive both a
-                  // longer translation than "Download" and a raised text scale. Neither
-                  // is exotic, and the result of not fitting is a striped overflow bar.
-                  Flexible(
-                    child: Text(
-                      label,
-                      style: theme.textTheme.labelMedium,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              // The em dash is a placeholder, and read aloud it is either silence
-              // or the words "em dash". Neither says that the figure is simply not in
-              // yet, which is what someone hearing the card needs to know.
-              Text(
-                value ?? '—',
-                style: theme.textTheme.titleMedium,
-                semanticsLabel: value == null ? l10n.noReadingYet : null,
-              ),
-              if (proxy case final proxy?) ...[
-                const SizedBox(height: 6),
-                // Same two colours the connections list uses for the same two things,
-                // so a rule sending a domain direct reads the same in both places.
-                _Share(color: theme.colorScheme.primary, label: l10n.actionProxy, value: proxy),
-                _Share(color: theme.colorScheme.tertiary, label: l10n.actionDirect, value: direct!),
-              ],
-              if (total case final value?)
-                Padding(
-                  padding: const EdgeInsets.only(top: 2),
-                  child: Text(
-                    l10n.totalTraffic(value),
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-            ],
-          ),
         ),
       ),
     );
+    if (choice == null || !context.mounted) return;
+    // A subscription could have been refreshed while the sheet was open.
+    final current = c.servers.where((o) => o.tag == choice.tag).firstOrNull;
+    if (current != null && current.tag != (c.activeTag ?? c.selected?.tag)) {
+      await c.switchTo(current);
+    }
   }
-}
-
-/// One side of the split. The dot is a shorthand, not the encoding — the label
-/// carries the meaning, so this still reads without colour.
-class _Share extends StatelessWidget {
-  const _Share({required this.color, required this.label, required this.value});
-
-  final Color color;
-  final String label;
-  final String value;
 
   @override
   Widget build(BuildContext context) {
+    final c = TunnelScope.of(context);
     final theme = Theme.of(context);
-    final muted = theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant);
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 1),
-      child: Row(
-        children: [
-          Container(
-            width: 6,
-            height: 6,
-            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+    final scheme = theme.colorScheme;
+    final l = AppLocalizations.of(context);
+    return Material(
+      color: scheme.surfaceContainer,
+      borderRadius: BorderRadius.circular(22),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: c.servers.isEmpty
+            ? onAdd
+            : c.status.stage.isBusy
+            ? null
+            : () => _choose(context),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 15, horizontal: 14),
+          child: VisibleListenableBuilder(
+            listenable: c.groupsChanged,
+            builder: (context) {
+              final tag = c.activeTag;
+              final current = tag == null || tag == server?.tag
+                  ? server
+                  : c.servers.where((s) => s.tag == tag).firstOrNull ?? server;
+              final ping = c.latency[current?.tag];
+              return ValueListenableBuilder<ExitIp?>(
+                valueListenable: c.exitIp,
+                builder: (context, exit, _) {
+                  final code = c.ipRoute && exit != null ? exit.country : '';
+                  return Row(
+                    children: [
+                      CircleAvatar(
+                        radius: 20,
+                        backgroundColor: scheme.primaryContainer,
+                        foregroundColor: scheme.onPrimaryContainer,
+                        child: code.isNotEmpty
+                            ? Text(
+                                code,
+                                style: theme.textTheme.labelLarge?.copyWith(
+                                  color: scheme.onPrimaryContainer,
+                                ),
+                              )
+                            : Icon(current == null ? Icons.add : Icons.dns_outlined, size: 21),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              current?.tag ??
+                                  (c.servers.isEmpty ? l.noServersYet : l.noServerSelected),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.titleMedium,
+                            ),
+                            if (current != null)
+                              Text(
+                                [
+                                  current.displayType.toUpperCase(),
+                                  if (c.autoCheckIp && exit != null)
+                                    exit.label
+                                  else if (current.server.isNotEmpty)
+                                    current.server,
+                                ].join(' · '),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      if (ping != null && ping.isMeasured) ...[
+                        const SizedBox(width: 6),
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 78),
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: LatencyChip(item: ping),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(width: 6),
+                      Icon(
+                        current == null ? Icons.chevron_right : Icons.expand_more,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ],
+                  );
+                },
+              );
+            },
           ),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Text(label, style: muted, overflow: TextOverflow.ellipsis),
-          ),
-          const SizedBox(width: 4),
-          Text(value, style: theme.textTheme.bodySmall),
-        ],
+        ),
       ),
     );
   }

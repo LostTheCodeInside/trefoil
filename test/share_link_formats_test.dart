@@ -113,10 +113,23 @@ void main() {
 
   group('transports', () {
     // Imported as plain TCP, they looked fine and never answered.
-    test('mKCP and the like are refused rather than read as TCP', () {
+    test('mKCP goes to Xray rather than being read as TCP', () {
       final out = ShareLink.parse('vless://$_uuid@192.0.2.1:443?type=kcp&security=none#K')!;
+      expect(out.problem, isNull);
+      expect(out.requiresXray, isTrue);
+    });
+
+    test('mKCP with a disguise Xray never had is refused', () {
+      final out = ShareLink.parse(
+        'vless://$_uuid@192.0.2.1:443?type=kcp&headerType=bogus&security=none#K',
+      )!;
       expect(out.problem?.code, ServerProblem.transport);
-      expect(out.problem?.detail, 'kcp');
+    });
+
+    test('a transport neither core has is refused rather than read as TCP', () {
+      final out = ShareLink.parse('vless://$_uuid@192.0.2.1:443?type=foo&security=none#K')!;
+      expect(out.problem?.code, ServerProblem.transport);
+      expect(out.problem?.detail, 'foo');
     });
 
     test('TCP with an HTTP header', () {

@@ -4,6 +4,12 @@ Trefoil is licensed under GPL-3.0-or-later (see [LICENSE](LICENSE)). It builds o
 projects below. Each keeps its own license; the full texts are in the linked
 repositories and in the module and package caches of a build.
 
+## Offline map
+
+The country labels and land outlines in `assets/earth.json` are derived from
+[Natural Earth 1:50m Admin 0 countries](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_50m_admin_0_countries.geojson)
+([public domain](https://www.naturalearthdata.com/about/terms-of-use/)).
+
 ## Native cores
 
 Compiled from source into `libcores.aar` by `scripts/build-cores.sh`. The exact

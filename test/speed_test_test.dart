@@ -172,6 +172,17 @@ void main() {
       // Nothing in the body, so there is nothing to divide by time.
       expect(await testing().download(), isNull);
     });
+
+    // A block page or a filtering proxy's refusal, with a body big enough to time.
+    test('is null when the server refuses with a body', () async {
+      final page = Uint8List(512 * 1024);
+      serve((request) async {
+        request.response.statusCode = 403;
+        request.response.add(page);
+        await request.response.close();
+      });
+      expect(await testing().download(), isNull);
+    });
   });
 
   group('upload', () {

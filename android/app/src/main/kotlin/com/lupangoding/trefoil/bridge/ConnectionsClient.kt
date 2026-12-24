@@ -53,6 +53,28 @@ class ConnectionsClient(
     private val lane = CoreCalls.Lane()
 
     /**
+     * Whether anyone is behind [onSnapshot] right now. The split speed meter keeps
+     * this client running on its own, and with the connections screen closed the
+     * list of up to [MAX_CONNECTIONS] maps built on every update went nowhere.
+     */
+    @Volatile
+    var snapshotsWanted = true
+        set(value) {
+            val turnedOn = value && !field
+            field = value
+            // A screen opened on a client that was already running gets the list now,
+            // not at the next update, which an idle tunnel may be slow to send.
+            if (turnedOn) lane.post { publish() }
+        }
+
+    /** On [lane], which is what [client] is touched from. */
+    private fun publish() {
+        val callback = onSnapshot ?: return
+        if (!snapshotsWanted || client == null) return
+        callback(synchronized(lock) { connections.values.map { it.toMap() } })
+    }
+
+    /**
      * Insertion-ordered so the list does not reshuffle on every update.
      *
      * Touched from two threads -- the core's callback thread fills it, the lane
@@ -118,6 +140,7 @@ class ConnectionsClient(
 
     override fun writeConnectionEvents(events: ConnectionEvents?) {
         if (events == null) return
+        val wanted = onSnapshot != null && snapshotsWanted
         val snapshot = synchronized(lock) {
             // A reset means the core is re-sending from scratch, so anything we hold
             // is stale rather than merely out of date.
@@ -179,9 +202,9 @@ class ConnectionsClient(
             while (connections.size > MAX_CONNECTIONS) {
                 connections.remove(connections.keys.first())
             }
-            if (onSnapshot == null) emptyList() else connections.values.map { it.toMap() }
+            if (wanted) connections.values.map { it.toMap() } else emptyList()
         }
-        onSnapshot?.invoke(snapshot)
+        if (wanted) onSnapshot?.invoke(snapshot)
     }
 
     /** Call with [lock] held. */

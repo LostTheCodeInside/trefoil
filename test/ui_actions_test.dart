@@ -2,11 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:trefoil/core/action_error.dart';
+import 'package:trefoil/core/profile/profile_store.dart';
 import 'package:trefoil/core/profile/routing.dart';
 import 'package:trefoil/core/tunnel_controller.dart';
 import 'package:trefoil/core/profile/usage_history.dart';
 import 'package:trefoil/l10n/app_localizations.dart';
 import 'package:trefoil/main.dart';
+import 'package:trefoil/ui/app_theme.dart';
 import 'package:trefoil/ui/app_shell.dart';
 import 'package:trefoil/ui/backup_screen.dart';
 import 'package:trefoil/ui/connections_screen.dart';
@@ -43,6 +45,12 @@ class _Controller extends TunnelController {
 
   @override
   Future<void> setLocale(String? code) async => locales.add(code);
+
+  @override
+  Future<void> setPalette(AppPalette choice) async {
+    paletteListenable.value = choice;
+    notifyListeners();
+  }
 
   @override
   ActionError? get lastActionError => _shown;
@@ -103,7 +111,12 @@ void main() {
 
   final l10n = lookupAppLocalizations(const Locale('en'));
 
-  Future<void> pump(WidgetTester tester, Widget home, {String locale = 'en'}) async {
+  Future<void> pump(
+    WidgetTester tester,
+    Widget home, {
+    String locale = 'en',
+    ThemeData? theme,
+  }) async {
     tester.view.physicalSize = const Size(1080, 2400);
     tester.view.devicePixelRatio = 3.0;
     addTearDown(tester.view.reset);
@@ -112,6 +125,7 @@ void main() {
         controller: controller,
         child: MaterialApp(
           locale: Locale(locale),
+          theme: theme,
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           home: home,
@@ -262,6 +276,41 @@ void main() {
       await tester.pumpAndSettle();
       expect(called, ['closeConnection']);
     });
+  });
+
+  testWidgets('all palettes can be selected and reset on a narrow display', (tester) async {
+    final device = ColorScheme.fromSeed(seedColor: const Color(0xff00897b));
+    await pump(
+      tester,
+      const GeneralSettingsScreen(),
+      theme: trefoilTheme(AppPalette.indigo, Brightness.light, device: device),
+    );
+    tester.view.physicalSize = const Size(960, 2100);
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpAndSettle();
+    for (final (name, palette) in [
+      (l10n.paletteIndigo, AppPalette.indigo),
+      (l10n.paletteOcean, AppPalette.ocean),
+      (l10n.paletteMint, AppPalette.mint),
+      (l10n.paletteAmber, AppPalette.amber),
+      (l10n.paletteRose, AppPalette.rose),
+      (l10n.paletteDevice, AppPalette.system),
+    ]) {
+      await tester.tap(find.byTooltip(name));
+      await tester.pumpAndSettle();
+      expect(controller.palette, palette);
+      expect(find.text(name), findsWidgets);
+    }
+    expect(controller.reconnects, 0);
+  });
+
+  testWidgets('without device colors there is no device palette', (tester) async {
+    // Android 11 and older: "device" would only be Indigo under another name.
+    await pump(tester, const GeneralSettingsScreen());
+    await tester.pumpAndSettle();
+    expect(find.byTooltip(l10n.paletteDevice), findsNothing);
+    expect(find.byTooltip(l10n.paletteIndigo), findsOneWidget);
   });
 
   testWidgets('a switch that could not be stored goes back', (tester) async {

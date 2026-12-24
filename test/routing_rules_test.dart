@@ -186,6 +186,78 @@ void main() {
       expect(RuleMatch.domainSuffix.isValid('example.com'), isTrue);
       expect(RuleMatch.domainSuffix.isValid('  '), isFalse);
     });
+
+    // Verdicts taken from Go's netip.ParsePrefix / ParseAddr, which is how sing-box
+    // reads ip_cidr. One value it refuses fails the whole config.
+    test('IP ranges are held to what sing-box parses', () {
+      for (final valid in [
+        '10.0.0.0/8',
+        '1.2.3.4',
+        '1.2.3.4/32',
+        '1.2.3.4/0',
+        '::/0',
+        '::1/128',
+        '2001:db8::/32',
+        '::ffff:1.2.3.4',
+        ' 1.2.3.4 ',
+      ]) {
+        expect(RuleMatch.ipCidr.isValid(valid), isTrue, reason: valid);
+      }
+      for (final invalid in [
+        'example.com',
+        '1.2.3.4/33',
+        '2001:db8::/129',
+        '01.2.3.4',
+        '1.2.3.4/024',
+        '1.2.3.4/',
+        '1.2.3.4/+8',
+        '::ffff:01.2.3.4',
+        '1.2.3',
+        '256.1.1.1',
+      ]) {
+        expect(RuleMatch.ipCidr.isValid(invalid), isFalse, reason: invalid);
+      }
+    });
+
+    // Verdicts taken from Go's regexp (RE2), which sing-box compiles domain_regex
+    // with; Dart's RegExp accepts every one of the refused ones.
+    test('regular expressions are held to what RE2 compiles', () {
+      for (final valid in [
+        r'^ads\..*$',
+        r'\d+\.example\.com$',
+        r'a{1000}',
+        r'[\]a]',
+        r'[^\]]',
+        r'\(?=x\)',
+        r'\x41',
+        r'\p{Han}',
+        r'\pL',
+        r'\12',
+        r'(?<name>a)',
+        r'[a-z\d]+',
+      ]) {
+        expect(RuleMatch.domainRegex.isValid(valid), isTrue, reason: valid);
+      }
+      for (final invalid in [
+        r'(?=a)b',
+        r'(?!a)b',
+        r'(?<=a)b',
+        r'(?<!a)b',
+        r'(a)\1',
+        r'\Z',
+        r'\e',
+        r'[\b]x',
+        r'a{1001}',
+        r'a{2,1001}',
+        r'\x4',
+        r'\k<n>',
+        r'\cA',
+        r'\u0041',
+        '(unclosed',
+      ]) {
+        expect(RuleMatch.domainRegex.isValid(invalid), isFalse, reason: invalid);
+      }
+    });
   });
 
   group('editing', () {

@@ -5,6 +5,7 @@ import '../l10n/app_localizations.dart';
 import '../main.dart';
 import 'app_shell.dart';
 import 'settings_widgets.dart';
+import 'confirm.dart';
 
 /// Splitting the TLS handshake past a filter that reads it.
 ///
@@ -40,7 +41,7 @@ class TlsSettingsScreen extends StatelessWidget {
                   children: [
                     const Icon(Icons.info_outline, size: 20),
                     const SizedBox(width: 12),
-                    Expanded(child: Text(l10n.fragmentXrayOnly)),
+                    Expanded(child: Text(l10n.fragmentScope)),
                   ],
                 ),
               ),
@@ -92,15 +93,40 @@ class TlsSettingsScreen extends StatelessWidget {
             secondary: const Icon(Icons.lock_open),
             title: Text(l10n.allowInsecure),
             subtitle: Text(l10n.allowInsecureBody),
-            onChanged: (value) =>
-                TunnelScope.read(context).updateSettings(settings.copyWith(allowInsecure: value)),
+            onChanged: (value) async {
+              // Off is always safe; on is asked, because nothing afterwards says it is on
+              // except this screen.
+              if (value &&
+                  !await confirmRisk(
+                    context,
+                    title: l10n.riskTurnOnTitle(l10n.allowInsecure),
+                    body: l10n.allowInsecureBody,
+                    action: l10n.actionTurnOn,
+                  )) {
+                return;
+              }
+              if (!context.mounted) return;
+              await TunnelScope.read(context)
+                  .updateSettings(settings.copyWith(allowInsecure: value));
+            },
           ),
           SwitchListTile(
             value: controller.insecureDownloads,
             secondary: const Icon(Icons.cloud_off),
             title: Text(l10n.insecureDownloads),
             subtitle: Text(l10n.insecureDownloadsBody),
-            onChanged: controller.setInsecureDownloads,
+            onChanged: (value) async {
+              if (value &&
+                  !await confirmRisk(
+                    context,
+                    title: l10n.riskTurnOnTitle(l10n.insecureDownloads),
+                    body: l10n.insecureDownloadsBody,
+                    action: l10n.actionTurnOn,
+                  )) {
+                return;
+              }
+              await controller.setInsecureDownloads(value);
+            },
           ),
           // Shown only while one of them is on: a standing warning about a state the
           // reader is not in is noise, and noise is what gets scrolled past.

@@ -7,6 +7,7 @@ import 'app_shell.dart';
 import 'secret_copy.dart';
 import 'settings_widgets.dart';
 import 'word_safe_text.dart';
+import 'confirm.dart';
 
 /// The TUN device itself — how packets get from Android into the core.
 class InboundSettingsScreen extends StatelessWidget {
@@ -155,9 +156,22 @@ class InboundSettingsScreen extends StatelessWidget {
             ),
             // Nothing to share until one of the local proxies exists.
             onChanged: hasLocalProxy
-                ? (value) =>
-                      TunnelScope.read(context)
-                          .updateSettings(settings.copyWith(shareInLocalNetwork: value))
+                ? (value) async {
+                    if (value &&
+                        !await confirmRisk(
+                          context,
+                          title: l10n.riskTurnOnTitle(l10n.shareInLocalNetwork),
+                          body: settings.localProxyLocked
+                              ? l10n.shareInLocalNetworkLockedBody
+                              : l10n.shareInLocalNetworkBody,
+                          action: l10n.actionTurnOn,
+                        )) {
+                      return;
+                    }
+                    if (!context.mounted) return;
+                    await TunnelScope.read(context)
+                        .updateSettings(settings.copyWith(shareInLocalNetwork: value));
+                  }
                 : null,
           ),
           const Divider(height: 32),

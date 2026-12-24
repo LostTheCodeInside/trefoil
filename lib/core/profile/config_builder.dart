@@ -226,7 +226,8 @@ class ConfigBuilder {
   /// skips a whole packet round trip. Requires [mixedPort]; Android 10+.
   final bool httpProxyForVpn;
 
-  /// Handshake-splitting, applied only on the Xray path. See [TlsTricks].
+  /// Handshake splitting. Fully on the Xray path; on sing-box's, the switch alone
+  /// (see [_withFragment]).
   final TlsTricks tlsTricks;
 
   /// Stream multiplexing, applied to the outbounds that support it. See
@@ -549,7 +550,7 @@ class ConfigBuilder {
 
     return {
       'log': {'level': logLevel, 'timestamp': true},
-      'dns': _dns(),
+      'dns': _dns(ruleSetPaths, {for (final m in members) m.tag}),
       'inbounds': [_tunInbound(), ..._localInbounds()],
       'outbounds': [
         {
@@ -593,7 +594,8 @@ class ConfigBuilder {
     final pool = servers.isEmpty ? [selected] : servers;
     final members = <_Member>[
       for (final server in pool)
-        if (!server.requiresXray && !server.requiresAmnezia && server.isUsable) _memberOf(server),
+        if (!server.requiresXray && !server.requiresAmnezia && server.isUsable)
+          _memberOf(server, idle: server.tag != selected.tag),
     ];
     if (!selected.requiresXray &&
         !selected.requiresAmnezia &&
@@ -613,7 +615,9 @@ class ConfigBuilder {
     }
     // A server named after one of the generated tags would silently replace it --
     // the selector pointing at itself, or a user's "warp" shadowing the real one.
-    final reserved = {proxyTag, autoTag, directTag, warpTag};
+    // Servers are renamed off these as they are stored (Outbound.withUniqueTags);
+    // this is for one that got past that.
+    const reserved = Outbound.reservedTags;
     // The server list is kept free of repeated names, but one that slipped through
     // must cost that one entry, not the whole config: sing-box rejects every config
     // that repeats a tag.
@@ -635,6 +639,21 @@ class ConfigBuilder {
     servers,
     (server) => server.requiresXray && XrayConfig.build(server, tricks: tlsTricks) != null,
   );
+
+  /// [server]'s AmneziaWG config as its core should run it: without keepalives unless
+  /// it is [selected]. The core runs either way, so the server can be measured and
+  /// switched to; see [_memberOf] for what the keepalives cost.
+  static String amneziaConfFor(Outbound server, Outbound selected) {
+    final conf = server.amneziaConf ?? '';
+    if (server.tag == selected.tag) return conf;
+    return [
+      for (final line in const LineSplitter().convert(conf))
+        // Matched the way both readers match keys: case, spaces and underscores aside.
+        if (line.split('=').first.toLowerCase().replaceAll(RegExp(r'[\s_]'), '') !=
+            'persistentkeepalive')
+          line,
+    ].join('\n');
+  }
 
   /// The one server the AmneziaWG core can carry. See [xrayServerFor].
   Outbound? amneziaServerFor(Outbound selected, List<Outbound> servers) =>
@@ -679,8 +698,19 @@ class ConfigBuilder {
     chain: const [],
   );
 
-  _Member _memberOf(Outbound server) {
+  /// One server as sing-box gets it. An [idle] one is there to be measured and
+  /// switched to, and sends no WireGuard keepalives: every endpoint kept its own
+  /// 25-second timer, so a list of them kept the phone's radio from ever sleeping.
+  /// One switched to live sends them again from the next connect; without them a
+  /// tunnel still works, it only stops holding a quiet NAT mapping open.
+  _Member _memberOf(Outbound server, {bool idle = false}) {
     final json = <String, Object?>{...server.json, 'tag': server.tag};
+    if (json['peers'] case final List<Object?> peers when idle) {
+      json['peers'] = [
+        for (final peer in peers)
+          if (peer is Map) {...peer}..remove('persistent_keepalive_interval') else peer,
+      ];
+    }
     // Tags are assigned here rather than stored, because this is the only place the
     // surrounding namespace is known. Each link dials into the next, and the server
     // itself dials into the first.
@@ -713,7 +743,29 @@ class ConfigBuilder {
   /// on the same map — applying one to the original and one to a copy is how a
   /// setting ends up silently absent for the selected server only.
   Map<String, Object?> _decorate(Map<String, Object?> outbound) =>
-      _withMultiplex(_withInsecure(_withoutDeadDetour(outbound)));
+      _withFragment(_withMultiplex(_withInsecure(_withoutDeadDetour(outbound))));
+
+  /// Handshake splitting for servers sing-box carries itself.
+  ///
+  /// sing-box has no knobs for it: the packets, size and delay of [TlsTricks] are
+  /// Xray's, and here the switch alone decides. Left off where it would do nothing
+  /// or worse. QUIC carries no TCP handshake to split. REALITY builds its own
+  /// handshake and ignores the option (sing-box 1.14), so setting it there would
+  /// only claim something that does not happen.
+  Map<String, Object?> _withFragment(Map<String, Object?> outbound) {
+    if (!tlsTricks.fragment || _quicTypes.contains(outbound['type'])) return outbound;
+    final tls = outbound['tls'];
+    if (tls is! Map || tls['enabled'] != true) return outbound;
+    if (tls['reality'] case {'enabled': true}) return outbound;
+    // The QUIC transport's handshake is UDP too: nothing to split.
+    if (outbound['transport'] case {'type': 'quic'}) return outbound;
+    return {
+      ...outbound,
+      'tls': {...tls.cast<String, Object?>(), 'fragment': true},
+    };
+  }
+
+  static const _quicTypes = {'hysteria', 'hysteria2', 'tuic'};
 
   /// Drops a detour to the bare `direct` outbound.
   ///
@@ -807,7 +859,7 @@ class ConfigBuilder {
     ];
   }
 
-  Map<String, Object?> _dns() => {
+  Map<String, Object?> _dns(Map<String, String> ruleSetPaths, Set<String> memberTags) => {
     'servers': [
       // Resolved through the proxy, so the upstream resolver sees the exit node
       // rather than the user's real network.
@@ -837,12 +889,55 @@ class ConfigBuilder {
           'query_type': [if (enableIpv6) 'AAAA', 'A'],
           'server': dnsFakeTag,
         },
+      ..._dnsFollowsRoute(ruleSetPaths, memberTags),
     ],
     'final': dnsRemoteTag,
     'strategy': _dnsStrategy,
     // No `independent_cache`: from sing-box 1.14 the cache always keys by server, so
     // an answer fetched through the proxy is never reused to dial the proxy itself.
   };
+
+  /// A name the route sends direct is looked up direct too, in the same order the
+  /// route decides it. Through the proxy it would get the addresses a resolver near
+  /// the exit hands out (a CDN in another country, for a domestic site), and in
+  /// Direct mode a proxy that is down would leave nothing resolving at all.
+  ///
+  /// Only name rules can take part: an IP rule is decided after the lookup.
+  List<Map<String, Object?>> _dnsFollowsRoute(
+    Map<String, String> ruleSetPaths,
+    Set<String> memberTags,
+  ) {
+    const byName = {
+      RuleMatch.domainSuffix,
+      RuleMatch.domain,
+      RuleMatch.domainKeyword,
+      RuleMatch.domainRegex,
+    };
+    final runs = <((RuleMatch, String), List<String>)>[];
+    for (final rule in routing.rules) {
+      // The same rules the route keeps, see [_customRules].
+      if (!rule.enabled || !rule.isValid || !byName.contains(rule.match)) continue;
+      if (rule.action == RuleAction.block) continue;
+      if (rule.action == RuleAction.warp && !routing.hasWarp) continue;
+      final direct = rule.action == RuleAction.direct && !memberTags.contains(rule.server);
+      final key = (rule.match, direct ? dnsDirectTag : dnsRemoteTag);
+      if (runs.isEmpty || runs.last.$1 != key) runs.add((key, []));
+      runs.last.$2.add(rule.value.trim());
+    }
+    final directSets = [
+      for (final preset in routing.activePresets)
+        if (!preset.isIpSet &&
+            preset.action == RuleAction.direct &&
+            ruleSetPaths.containsKey(preset.id))
+          preset.id,
+    ];
+    return [
+      {'clash_mode': modeDirect, 'server': dnsDirectTag},
+      {'clash_mode': modeGlobal, 'server': dnsRemoteTag},
+      for (final (key, values) in runs) {key.$1.field: values, 'server': key.$2},
+      if (directSets.isNotEmpty) {'rule_set': directSets, 'server': dnsDirectTag},
+    ];
+  }
 
   /// Auto tracks the IPv6 setting: asking for AAAA records on a tunnel carrying no
   /// IPv6 gets addresses that cannot be reached.

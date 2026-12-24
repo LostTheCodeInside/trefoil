@@ -1,11 +1,15 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../core/incoming_import.dart';
 import '../core/profile/amnezia_obfuscation.dart';
+import '../core/profile/config_builder.dart';
 import '../core/profile/outbound.dart';
 import '../core/profile/server_usage.dart';
+import '../core/tunnel_channel.dart';
 import '../core/tunnel_controller.dart';
 import '../core/tunnel_status.dart';
 import '../core/profile/profile_store.dart';
@@ -18,6 +22,7 @@ import 'error_text.dart';
 import 'scan_screen.dart';
 import 'secret_copy.dart';
 import 'speed_test_sheet.dart';
+import 'confirm.dart';
 
 /// How the list is ordered.
 enum ServerSort {
@@ -50,7 +55,8 @@ class _ServersScreenState extends State<ServersScreen> {
     });
   }
 
-  String _query = '';
+  final _search = TextEditingController();
+  String get _query => _search.text.trim().toLowerCase();
   ServerSort _sort = ServerSort.name;
 
   // What the list showed last, and what it was built from. A latency reading
@@ -93,12 +99,9 @@ class _ServersScreenState extends State<ServersScreen> {
   @override
   void dispose() {
     _settle?.cancel();
+    _search.dispose();
     super.dispose();
   }
-
-  /// Below this a search box is clutter; above it, scrolling blind is the only
-  /// alternative. Subscriptions routinely carry fifty or more.
-  static const _searchThreshold = 8;
 
   @override
   Widget build(BuildContext context) {
@@ -114,108 +117,129 @@ class _ServersScreenState extends State<ServersScreen> {
 
   Widget _body(BuildContext context, TunnelController controller) {
     final l10n = AppLocalizations.of(context);
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     final all = controller.servers;
     final latency = controller.latency;
     final groups = _visible(all, latency, controller.subscriptions);
     final selectedTag = controller.selected?.tag;
-    final activeTag = controller.activeTag;
+    final activeTag =
+        controller.status.stage.isActive && controller.mode != ConfigBuilder.modeDirect
+        ? controller.activeTag
+        : null;
 
-    Widget tile(Outbound server) => _ServerTile(
-      server: server,
-      selected: selectedTag == server.tag,
-      // What is actually carrying traffic, which after a live switch is the more
-      // useful thing to show.
-      active: activeTag == server.tag,
-      // The map built once above, not `controller.latency` -- reading that getter per
-      // row rebuilt the whole map per row.
-      latency: latency[server.tag],
-      measured: controller.measuredLatency[server.tag],
-      reachability: controller.reachability[server.tag],
-      // Read from the running config rather than guessed at: one instance of each
-      // other core runs, so a second server of the same kind is not in the group and
-      // has nothing to be measured against.
-      unmeasurable: controller.status.stage.isActive && !latency.containsKey(server.tag),
-      usage: controller.serverUsage[server.tag],
-    );
+    if (!identical(all, _tilesFor)) {
+      _tiles.clear();
+      _tilesFor = all;
+    }
+    // [slot] keeps a second copy of a row apart from the first, so the two do not
+    // keep replacing each other in the cache.
+    Widget tile(Outbound server, bool first, bool last, {String? slot}) {
+      final inputs = [
+        server,
+        first,
+        last,
+        selectedTag == server.tag,
+        activeTag == server.tag,
+        latency[server.tag],
+        controller.measuredLatency[server.tag],
+        controller.reachability[server.tag],
+        controller.status.stage.isActive && !latency.containsKey(server.tag),
+        controller.serverUsage[server.tag],
+      ];
+      final key = slot ?? server.tag;
+      if (_tiles[key] case (final before, final built) when listEquals(before, inputs)) {
+        return built;
+      }
+      final built = _tile(controller, latency, server, first, last, selectedTag, activeTag);
+      _tiles[key] = (inputs, built);
+      return built;
+    }
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(l10n.serversTitle),
+        backgroundColor: colors.surface,
+        titleSpacing: 20,
+        title: Row(
+          children: [
+            Icon(Icons.dns_rounded, size: 26, color: colors.primary),
+            const SizedBox(width: 10),
+            Flexible(
+              child: Text(
+                l10n.serversTitle,
+                style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
         actions: [
           // Two questions. "The one I am on" is measured through the tunnel from here
           // -- the whole path, which works the same for a server running on another
           // core -- unless this app is left out of the tunnel, when the core measures
           // it instead.
-          PopupMenuButton<_TestAction>(
-            icon: controller.isTesting
-                ? const SizedBox(
-                    height: 18,
-                    width: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.bolt),
-            // Measuring is done through the running tunnel, so there is nothing to
-            // test while it is down.
-            tooltip: controller.status.stage.isActive
-                ? l10n.testLatency
-                : l10n.testLatencyNeedsConnection,
-            // Enabled whatever the tunnel is doing: one of the three works without it,
-            // and a button that cannot be opened cannot say which. Disabled while a
-            // test runs, which can take minutes for a long list.
-            enabled: !controller.isTesting && !controller.isProbing,
-            onSelected: (action) => switch (action) {
-              _TestAction.inUse => controller.testActiveLatency(),
-              _TestAction.everyServer => controller.testLatency(),
-              _TestAction.reachability => controller.probeReachability(),
-            },
-            itemBuilder: (context) => [
-              PopupMenuItem(
-                value: _TestAction.inUse,
-                enabled: controller.status.stage.isActive,
-                child: ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.my_location),
-                  title: Text(l10n.testSelectedServer),
-                ),
-              ),
-              PopupMenuItem(
-                value: _TestAction.everyServer,
-                enabled: controller.status.stage.isActive,
-                child: ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.bolt),
-                  title: Text(l10n.testAllServers),
-                ),
-              ),
-              // The one that does not need the tunnel. It measures something else —
-              // how long the server's address takes to accept a connection — so it is
-              // its own item rather than a silent fallback for the one above.
-              PopupMenuItem(
-                value: _TestAction.reachability,
-                enabled: controller.canProbeReachability,
-                child: ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.network_ping),
-                  title: Text(l10n.checkReachability),
-                ),
-              ),
-            ],
-          ),
-          IconButton(
-            icon: const Icon(Icons.speed),
-            tooltip: l10n.speedTest,
-            onPressed: controller.status.stage.isActive ? () => showSpeedTest(context) : null,
-          ),
-          if (all.length > 1)
-            PopupMenuButton<ServerSort>(
-              icon: const Icon(Icons.sort),
-              tooltip: l10n.sort,
-              initialValue: _sort,
-              onSelected: (value) => setState(() => _sort = value),
+          if (all.isNotEmpty)
+            PopupMenuButton<_TestAction>(
+              icon: controller.isTesting || controller.isProbing
+                  ? const SizedBox(
+                      height: 18,
+                      width: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.bolt),
+              // Measuring is done through the running tunnel, so there is nothing to
+              // test while it is down.
+              tooltip: controller.status.stage.isActive
+                  ? l10n.testLatency
+                  : l10n.testLatencyNeedsConnection,
+              // Enabled whatever the tunnel is doing: one of the three works without it,
+              // and a button that cannot be opened cannot say which. Disabled while a
+              // test runs, which can take minutes for a long list.
+              enabled: !controller.isTesting && !controller.isProbing,
+              onSelected: (action) => switch (action) {
+                _TestAction.inUse => controller.testActiveLatency(),
+                _TestAction.everyServer => controller.testLatency(),
+                _TestAction.reachability => controller.probeReachability(),
+              },
               itemBuilder: (context) => [
-                for (final sort in ServerSort.values)
-                  PopupMenuItem(value: sort, child: Text(sort.label(l10n))),
+                PopupMenuItem(
+                  value: _TestAction.inUse,
+                  enabled: controller.status.stage.isActive,
+                  child: ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.my_location),
+                    title: Text(l10n.testSelectedServer),
+                  ),
+                ),
+                PopupMenuItem(
+                  value: _TestAction.everyServer,
+                  enabled: controller.status.stage.isActive,
+                  child: ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.bolt),
+                    title: Text(l10n.testAllServers),
+                  ),
+                ),
+                // The one that does not need the tunnel. It measures something else —
+                // how long the server's address takes to accept a connection — so it is
+                // its own item rather than a silent fallback for the one above.
+                PopupMenuItem(
+                  value: _TestAction.reachability,
+                  enabled: controller.canProbeReachability,
+                  child: ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.network_ping),
+                    title: Text(l10n.checkReachability),
+                  ),
+                ),
               ],
+            ),
+          if (all.isNotEmpty)
+            IconButton(
+              icon: const Icon(Icons.speed_rounded),
+              tooltip: l10n.speedTest,
+              onPressed: controller.status.stage.isActive ? () => showSpeedTest(context) : null,
             ),
           if (controller.subscriptions.isNotEmpty)
             IconButton(
@@ -223,29 +247,69 @@ class _ServersScreenState extends State<ServersScreen> {
               tooltip: l10n.subscriptions,
               onPressed: () => _showSubscriptions(context),
             ),
+          const SizedBox(width: 8),
         ],
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => _showAddSheet(context),
-        icon: const Icon(Icons.add),
-        label: Text(l10n.actionAdd),
       ),
       body: AdaptiveBody(
         child: Column(
           children: [
             if (controller.needsReimport) const _ReimportBanner(),
-            if (all.length >= _searchThreshold)
+            if (all.isNotEmpty)
               Padding(
-                padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-                child: SearchBar(
-                  hintText: l10n.searchServers(all.length),
-                  leading: const Icon(Icons.search),
-                  onChanged: (value) => setState(() => _query = value.trim().toLowerCase()),
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: SearchBar(
+                        controller: _search,
+                        elevation: const WidgetStatePropertyAll(0),
+                        backgroundColor: WidgetStatePropertyAll(colors.surfaceContainer),
+                        padding: const WidgetStatePropertyAll(
+                          EdgeInsetsDirectional.only(start: 16, end: 4),
+                        ),
+                        hintText: l10n.searchServers(all.length),
+                        leading: const Icon(Icons.search_rounded),
+                        onChanged: (_) => setState(() {}),
+                        trailing: [
+                          if (_search.text.isNotEmpty)
+                            IconButton(
+                              tooltip: l10n.actionClear,
+                              icon: const Icon(Icons.close),
+                              onPressed: () => setState(_search.clear),
+                            ),
+                          if (all.length > 1)
+                            PopupMenuButton<ServerSort>(
+                              icon: Icon(
+                                Icons.sort,
+                                color: _sort == ServerSort.latency ? colors.primary : null,
+                              ),
+                              tooltip: l10n.sort,
+                              initialValue: _sort,
+                              onSelected: (value) => setState(() => _sort = value),
+                              itemBuilder: (context) => [
+                                for (final sort in ServerSort.values)
+                                  PopupMenuItem(value: sort, child: Text(sort.label(l10n))),
+                              ],
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    FloatingActionButton(
+                      heroTag: null,
+                      backgroundColor: colors.primary,
+                      foregroundColor: colors.onPrimary,
+                      elevation: 0,
+                      tooltip: l10n.actionAddServer,
+                      onPressed: () => _showAddSheet(context),
+                      child: const Icon(Icons.add, size: 28),
+                    ),
+                  ],
                 ),
               ),
             Expanded(
               child: all.isEmpty
-                  ? _EmptyState(l10n)
+                  ? _EmptyState(l10n, () => _showAddSheet(context))
                   : groups.isEmpty
                   ? _NoMatches(l10n)
                   : RefreshIndicator(
@@ -256,19 +320,46 @@ class _ServersScreenState extends State<ServersScreen> {
                       onRefresh: controller.refreshAllSubscriptions,
                       child: _touchAware(
                         CustomScrollView(
+                          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                          physics: const AlwaysScrollableScrollPhysics(),
                           slivers: [
                             SliverPadding(
                               // The system navigation bar is behind the body only in the
                               // rail layout; with a bottom bar the Scaffold has already
                               // taken it out, and this adds nothing.
                               padding: EdgeInsets.fromLTRB(
-                                12,
-                                8,
-                                12,
-                                bottomInset(context, extra: 96),
+                                16,
+                                4,
+                                16,
+                                bottomInset(context, extra: 16),
                               ),
                               sliver: SliverMainAxisGroup(
                                 slivers: [
+                                  // On a long list the server in use is usually off
+                                  // screen, in whichever group it came from. Kept at
+                                  // the top too, where a glance finds it; not while
+                                  // searching, when the list is the matches.
+                                  if (_query.isEmpty && all.length > _pinFrom)
+                                    if (all
+                                            .where((s) => s.tag == (activeTag ?? selectedTag))
+                                            .firstOrNull
+                                        case final current?) ...[
+                                      SliverToBoxAdapter(
+                                        child: Padding(
+                                          padding: const EdgeInsets.fromLTRB(4, 8, 4, 8),
+                                          child: Text(
+                                            l10n.serversInUse,
+                                            style: theme.textTheme.labelLarge?.copyWith(
+                                              color: colors.primary,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      SliverToBoxAdapter(
+                                        child: tile(current, true, true, slot: '\u0000in use'),
+                                      ),
+                                      const SliverToBoxAdapter(child: SizedBox(height: 12)),
+                                    ],
                                   for (final group in groups)
                                     _groupSlivers(context, controller, group, selectedTag, tile),
                                 ],
@@ -295,7 +386,7 @@ class _ServersScreenState extends State<ServersScreen> {
     TunnelController controller,
     _Group group,
     String? selectedTag,
-    Widget Function(Outbound) tile,
+    Widget Function(Outbound, bool, bool) tile,
   ) {
     final key = group.subscription?.id ?? '';
     final folded = group.headed && _query.isEmpty && _collapsed.contains(key);
@@ -325,11 +416,51 @@ class _ServersScreenState extends State<ServersScreen> {
           ),
         SliverList.builder(
           itemCount: folded ? 0 : group.servers.length,
-          itemBuilder: (context, index) => tile(group.servers[index]),
+          itemBuilder: (context, index) =>
+              tile(group.servers[index], index == 0, index == group.servers.length - 1),
         ),
       ],
     );
   }
+
+  /// Rows as last built, with what they were built from. Handing Flutter the identical
+  /// widget again is what lets it skip a row whose figures did not change: a latency
+  /// report moving a few readings, or a change elsewhere in the app, used to rebuild
+  /// every row on screen. Emptied whenever the server list itself changes.
+  final _tiles = <String, (List<Object?>, Widget)>{};
+
+  /// From how many servers the one in use is also shown above the list: about what
+  /// fits on a phone screen.
+  static const _pinFrom = 8;
+  List<Outbound>? _tilesFor;
+
+  Widget _tile(
+    TunnelController controller,
+    Map<String, OutboundItem> latency,
+    Outbound server,
+    bool first,
+    bool last,
+    String? selectedTag,
+    String? activeTag,
+  ) => _ServerTile(
+    first: first,
+    last: last,
+    server: server,
+    selected: selectedTag == server.tag,
+    // What is actually carrying traffic, which after a live switch is the more
+    // useful thing to show.
+    active: activeTag == server.tag,
+    // The map built once above, not `controller.latency` -- reading that getter per
+    // row rebuilt the whole map per row.
+    latency: latency[server.tag],
+    measured: controller.measuredLatency[server.tag],
+    reachability: controller.reachability[server.tag],
+    // Read from the running config rather than guessed at: one instance of each
+    // other core runs, so a second server of the same kind is not in the group and
+    // has nothing to be measured against.
+    unmeasurable: controller.status.stage.isActive && !latency.containsKey(server.tag),
+    usage: controller.serverUsage[server.tag],
+  );
 
   /// The list as shown: filtered by the query, in the chosen order.
   ///
@@ -420,15 +551,16 @@ class _ServersScreenState extends State<ServersScreen> {
     // A subscription's name finds all of its servers: it is the one name people
     // remember for a provider whose servers are called "SG-03".
     final sources = {for (final s in subscriptions) s.id: s.name.toLowerCase()};
-    final filtered = _query.isEmpty
+    final query = _query;
+    final filtered = query.isEmpty
         ? [...servers]
         : servers
               .where(
                 (s) =>
-                    names[s.tag]!.contains(_query) ||
-                    (sources[s.subscriptionId]?.contains(_query) ?? false) ||
-                    s.server.toLowerCase().contains(_query) ||
-                    s.type.toLowerCase().contains(_query),
+                    names[s.tag]!.contains(query) ||
+                    (sources[s.subscriptionId]?.contains(query) ?? false) ||
+                    s.server.toLowerCase().contains(query) ||
+                    s.type.toLowerCase().contains(query),
               )
               .toList();
 
@@ -551,7 +683,7 @@ class _GroupHeader extends StatelessWidget {
                   onTap: onToggle,
                   borderRadius: BorderRadius.circular(12),
                   child: Padding(
-                    padding: const EdgeInsets.fromLTRB(8, 10, 8, 10),
+                    padding: const EdgeInsetsDirectional.fromSTEB(2, 13, 8, 13),
                     child: Row(
                       children: [
                         AnimatedRotation(
@@ -565,7 +697,7 @@ class _GroupHeader extends StatelessWidget {
                           ),
                         ),
                         const SizedBox(width: 6),
-                        Expanded(
+                        Flexible(
                           child: Text(
                             title,
                             maxLines: 1,
@@ -573,15 +705,17 @@ class _GroupHeader extends StatelessWidget {
                             style: theme.textTheme.titleSmall?.copyWith(color: scheme.primary),
                           ),
                         ),
+                        const SizedBox(width: 8),
                         if (folded && holdsSelected) ...[
                           Icon(Icons.check_circle, size: 16, color: scheme.primary),
                           const SizedBox(width: 6),
                         ],
-                        Text(
-                          '$count',
-                          style: theme.textTheme.labelMedium?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
+                        Badge(
+                          backgroundColor: scheme.surfaceContainerHigh,
+                          textColor: scheme.onSurfaceVariant,
+                          largeSize: 22,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          label: Text('$count', style: theme.textTheme.labelMedium),
                         ),
                       ],
                     ),
@@ -629,6 +763,8 @@ class _GroupHeader extends StatelessWidget {
 
 class _ServerTile extends StatelessWidget {
   const _ServerTile({
+    required this.first,
+    required this.last,
     required this.server,
     required this.selected,
     required this.active,
@@ -639,6 +775,7 @@ class _ServerTile extends StatelessWidget {
     required this.usage,
   });
 
+  final bool first, last;
   final Outbound server;
   final bool selected;
   final bool active;
@@ -663,33 +800,90 @@ class _ServerTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final l10n = AppLocalizations.of(context);
+    final type = Theme.of(context).textTheme;
+    const outer = Radius.circular(22);
+    const inner = Radius.circular(5);
+    final radius = BorderRadius.vertical(top: first ? outer : inner, bottom: last ? outer : inner);
+    final emphasized = active || selected;
+    final tint = emphasized ? scheme.onPrimaryContainer : scheme.onSurface;
+    final ms =
+        measured?.inMilliseconds ??
+        (latency == null
+            ? reachability?.inMilliseconds
+            : latency!.isMeasured && latency!.isReachable
+            ? latency!.delayMs
+            : null);
+    final timedOut =
+        measured == null && latency != null && latency!.isMeasured && !latency!.isReachable;
     return Card(
-      margin: const EdgeInsets.symmetric(vertical: 4),
-      color: active || selected ? scheme.secondaryContainer : null,
+      elevation: 0,
+      margin: const EdgeInsets.symmetric(vertical: 1.5),
+      shape: RoundedRectangleBorder(borderRadius: radius),
+      clipBehavior: Clip.antiAlias,
+      color: emphasized ? scheme.primaryContainer : scheme.surfaceContainer,
       child: ListTile(
-        // Announces "selected" in the reader's own language, on the same node as the
-        // tap. Until now the chosen server was marked by a container colour and a
-        // check icon, and a screen reader can see neither. selectedColor is pinned to
-        // the colour the title already resolves to, so this changes nothing visually.
+        contentPadding: const EdgeInsetsDirectional.only(start: 15, end: 2),
+        horizontalTitleGap: 10,
+        minLeadingWidth: 24,
+        minVerticalPadding: 12,
+        shape: RoundedRectangleBorder(borderRadius: radius),
         selected: selected,
-        selectedColor: scheme.onSurface,
-        leading: CircleAvatar(
-          backgroundColor: selected ? scheme.primary : scheme.surfaceContainerHighest,
-          child: Icon(
-            !server.isUsable
-                ? Icons.warning_amber_rounded
-                : (selected ? Icons.check : Icons.lan_outlined),
-            size: 20,
-            color: selected ? scheme.onPrimary : scheme.onSurfaceVariant,
-          ),
+        selectedColor: tint,
+        iconColor: scheme.onSurfaceVariant,
+        leading: Icon(
+          !server.isUsable
+              ? Icons.error_outline_rounded
+              : selected
+              ? Icons.check_circle_rounded
+              : Icons.radio_button_unchecked_rounded,
+          color: !server.isUsable
+              ? scheme.error
+              : selected
+              ? scheme.primary
+              : scheme.outline,
+          size: selected || !server.isUsable ? 24 : 21,
         ),
-        title: Text(server.tag, maxLines: 1, overflow: TextOverflow.ellipsis),
+        title: Row(
+          children: [
+            Expanded(
+              child: Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 2,
+                children: [
+                  Text(
+                    server.tag,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: type.titleMedium?.copyWith(fontWeight: FontWeight.w600, color: tint),
+                  ),
+                  if (active)
+                    Badge(
+                      largeSize: 20,
+                      padding: const EdgeInsets.symmetric(horizontal: 7),
+                      backgroundColor: scheme.primary,
+                      textColor: scheme.onPrimary,
+                      label: Text(l10n.serverActive),
+                    ),
+                ],
+              ),
+            ),
+            if (ms != null || timedOut) ...[
+              const SizedBox(width: 6),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 98),
+                child: _Delay(milliseconds: ms, tcp: measured == null && latency == null),
+              ),
+            ],
+          ],
+        ),
         subtitle: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
               '${server.displayType.toUpperCase()} · ${server.server}:${server.serverPort}',
+              style: type.bodySmall?.copyWith(color: emphasized ? tint : scheme.onSurfaceVariant),
               // An address reads left to right in every language. Laid out right to
               // left, the port moved to the front and the ellipsis cut the host.
               textDirection: TextDirection.ltr,
@@ -750,35 +944,21 @@ class _ServerTile extends StatelessWidget {
               ),
           ],
         ),
-        trailing: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (measured case final measured?)
-              Text(
-                '${measured.inMilliseconds} ms',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: latencyColor(scheme, measured.inMilliseconds),
-                  fontWeight: FontWeight.w500,
-                ),
-              )
-            else if (latency != null)
-              LatencyChip(item: latency!)
-            else if (reachability case final reachability?)
-              Text(
-                '${reachability.inMilliseconds} ms',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: latencyColor(scheme, reachability.inMilliseconds),
-                  fontStyle: FontStyle.italic,
-                ),
-              ),
+        trailing:
             // Behind a menu rather than a bare icon: removing a server is one tap
             // from a scrolling list, and copying its link needed somewhere to live.
             PopupMenuButton<_ServerAction>(
               icon: const Icon(Icons.more_vert),
               onSelected: (action) => _act(context, action),
               itemBuilder: (context) => [
+                PopupMenuItem(
+                  value: _ServerAction.edit,
+                  child: ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.edit_outlined),
+                    title: Text(l10n.actionEdit),
+                  ),
+                ),
                 // Absent when there is nothing to copy: a custom outbound pasted as
                 // JSON never had a link, and neither did anything saved before the
                 // app started keeping them.
@@ -801,8 +981,6 @@ class _ServerTile extends StatelessWidget {
                 ),
               ],
             ),
-          ],
-        ),
         // Switches the live tunnel where possible, reconnecting only when it must.
         onTap: () => TunnelScope.read(context).switchTo(server),
       ),
@@ -810,9 +988,66 @@ class _ServerTile extends StatelessWidget {
   }
 }
 
+/// The bars summarize the same delay as the number. An unmeasured server
+/// gets neither. Italics still distinguish a TCP probe from a tunnel RTT.
+class _Delay extends StatelessWidget {
+  const _Delay({required this.milliseconds, required this.tcp});
+  final int? milliseconds;
+  final bool tcp;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final ms = milliseconds;
+    final color = ms == null ? colors.error : latencyColor(colors, ms);
+    final bars = switch (ms) {
+      null => 0,
+      < 100 => 4,
+      < 300 => 3,
+      < 800 => 2,
+      _ => 1,
+    };
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (ms != null) ...[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              for (var i = 0; i < 4; i++)
+                Container(
+                  width: 3,
+                  height: 4.0 + 3 * i,
+                  margin: const EdgeInsetsDirectional.only(end: 1.5),
+                  decoration: BoxDecoration(
+                    color: i < bars ? color : color.withValues(alpha: .25),
+                    borderRadius: BorderRadius.circular(1.5),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(width: 4),
+        ],
+        Flexible(
+          child: Text(
+            ms == null ? AppLocalizations.of(context).latencyTimeout : '$ms ms',
+            style: theme.textTheme.labelMedium?.copyWith(
+              color: color,
+              fontStyle: tcp ? FontStyle.italic : null,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 enum _TestAction { inUse, everyServer, reachability }
 
-enum _ServerAction { copyLink, remove }
+enum _ServerAction { edit, copyLink, remove }
+
+enum _SubscriptionAction { support, deviceId, remove }
 
 extension on _ServerTile {
   Future<void> _act(BuildContext context, _ServerAction action) async {
@@ -820,6 +1055,13 @@ extension on _ServerTile {
     final l10n = AppLocalizations.of(context);
     final messenger = ScaffoldMessenger.of(context);
     switch (action) {
+      case _ServerAction.edit:
+        await showModalBottomSheet<void>(
+          context: context,
+          isScrollControlled: true,
+          showDragHandle: true,
+          builder: (_) => _EditSheet(server: server),
+        );
       case _ServerAction.copyLink:
         // The link is the server's credentials, so it goes out flagged as a secret.
         await copySecret(context, server.link!);
@@ -844,6 +1086,174 @@ extension on _ServerTile {
             ),
           );
     }
+  }
+}
+
+/// A server's name, and for one sing-box carries itself, its outbound as JSON.
+///
+/// Servers behind Xray or AmneziaWG are kept as their link or config, which this
+/// JSON does not describe, so for those only the name can change.
+class _EditSheet extends StatefulWidget {
+  const _EditSheet({required this.server});
+
+  final Outbound server;
+
+  @override
+  State<_EditSheet> createState() => _EditSheetState();
+}
+
+class _EditSheetState extends State<_EditSheet> {
+  late final _name = TextEditingController(text: widget.server.tag);
+  late final String _original = _encode(widget.server.json);
+  late final _json = TextEditingController(text: _original);
+  late final bool _parrotWas = widget.server.json['disable_chrome_parrot'] != true;
+  late bool _parrot = _parrotWas;
+  String? _nameError;
+  String? _jsonError;
+  bool _busy = false;
+
+  Outbound get _server => widget.server;
+  bool get _jsonEditable => !_server.requiresXray && !_server.requiresAmnezia;
+
+  static String _encode(Map<String, Object?> json) =>
+      const JsonEncoder.withIndent('  ').convert({...json}..remove('tag'));
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _json.dispose();
+    super.dispose();
+  }
+
+  /// The JSON to save, or null when it is as it was.
+  String? _source() {
+    if (!_jsonEditable) return null;
+    var text = _json.text;
+    if (_parrot != _parrotWas) {
+      // Applied to what is in the field. Text that does not parse goes through as
+      // it is, and the parser says what is wrong with it.
+      try {
+        if (jsonDecode(text) case final Map<String, Object?> map) {
+          if (_parrot) {
+            map.remove('disable_chrome_parrot');
+          } else {
+            map['disable_chrome_parrot'] = true;
+          }
+          text = _encode(map);
+        }
+      } on FormatException {
+        // Left to the parser.
+      }
+    }
+    return text == _original ? null : text;
+  }
+
+  Future<void> _save() async {
+    final l10n = AppLocalizations.of(context);
+    final controller = TunnelScope.read(context);
+    final name = _name.text.trim();
+    if (!controller.nameIsFree(name, _server)) {
+      setState(() => _nameError = l10n.nameTaken);
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _jsonError = null;
+    });
+    Object? error;
+    var done = false;
+    try {
+      done = await controller.editServer(_server, name: name, source: _source());
+      if (!done) error = controller.takeActionError();
+    } catch (e) {
+      error = e;
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      if (error != null) {
+        _jsonError = describeError(l10n, error);
+      } else if (!done) {
+        // Nothing reported: the name was taken while the core was checking.
+        _nameError = l10n.nameTaken;
+      }
+    });
+    if (done) Navigator.of(context).pop();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final theme = Theme.of(context);
+    final note = theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant);
+    return Padding(
+      padding: EdgeInsets.only(bottom: sheetInset(context)),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(l10n.editServerTitle, style: theme.textTheme.titleLarge),
+            const SizedBox(height: 16),
+            TextField(
+              controller: _name,
+              textInputAction: TextInputAction.done,
+              onChanged: (_) {
+                if (_nameError != null) setState(() => _nameError = null);
+              },
+              decoration: InputDecoration(labelText: l10n.fieldName, errorText: _nameError),
+            ),
+            if (_server.subscriptionId != null) ...[
+              const SizedBox(height: 8),
+              Text(l10n.editSubscriptionNote, style: note),
+            ],
+            const SizedBox(height: 16),
+            if (_jsonEditable) ...[
+              TextField(
+                controller: _json,
+                minLines: 6,
+                maxLines: 12,
+                autocorrect: false,
+                enableSuggestions: false,
+                textDirection: TextDirection.ltr,
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                onChanged: (_) {
+                  if (_jsonError != null) setState(() => _jsonError = null);
+                },
+                decoration: InputDecoration(
+                  labelText: l10n.fieldOutboundJson,
+                  errorText: _jsonError,
+                  errorMaxLines: 4,
+                  alignLabelWithHint: true,
+                ),
+              ),
+              // sing-box imitates Chrome's QUIC handshake, which offers no Ed25519
+              // signatures, so a server with such a certificate never answers it.
+              if (_server.type == 'hysteria2')
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: _parrot,
+                  title: Text(l10n.hy2ChromeParrot),
+                  subtitle: Text(l10n.hy2ChromeParrotBody),
+                  onChanged: (value) => setState(() => _parrot = value),
+                ),
+            ] else
+              Text(l10n.editNameOnly, style: note),
+            const SizedBox(height: 20),
+            FilledButton(
+              onPressed: _busy ? null : _save,
+              child: _busy
+                  ? const SizedBox(
+                      height: 18,
+                      width: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Text(l10n.actionSave),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 
@@ -959,7 +1369,8 @@ class _NoMatches extends StatelessWidget {
 }
 
 class _EmptyState extends StatelessWidget {
-  const _EmptyState(this.l10n);
+  const _EmptyState(this.l10n, this.onAdd);
+  final VoidCallback onAdd;
 
   final AppLocalizations l10n;
 
@@ -967,12 +1378,12 @@ class _EmptyState extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(32),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.dns_outlined, size: 56, color: theme.colorScheme.onSurfaceVariant),
+            Icon(Icons.dns_outlined, size: 56, color: theme.colorScheme.primary),
             const SizedBox(height: 16),
             Text(l10n.serversEmptyTitle, style: theme.textTheme.titleMedium),
             const SizedBox(height: 8),
@@ -982,6 +1393,16 @@ class _EmptyState extends StatelessWidget {
               style: theme.textTheme.bodyMedium?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
               ),
+            ),
+            const SizedBox(height: 24),
+            FloatingActionButton.extended(
+              heroTag: null,
+              onPressed: onAdd,
+              backgroundColor: theme.colorScheme.primary,
+              foregroundColor: theme.colorScheme.onPrimary,
+              elevation: 0,
+              icon: const Icon(Icons.add),
+              label: Text(l10n.actionAdd),
             ),
           ],
         ),
@@ -1259,24 +1680,13 @@ Future<void> _confirmRemoveSubscription(
 ) async {
   final l10n = AppLocalizations.of(context);
   final count = controller.servers.where((s) => s.subscriptionId == sub.id).length;
-  final confirmed = await showDialog<bool>(
-    context: context,
-    builder: (context) => AlertDialog(
-      title: Text(l10n.removeSubscriptionTitle(sub.name)),
-      content: Text(l10n.removeSubscriptionBody(count)),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(false),
-          child: Text(l10n.actionCancel),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.of(context).pop(true),
-          child: Text(l10n.actionRemove),
-        ),
-      ],
-    ),
+  final confirmed = await confirmRisk(
+    context,
+    title: l10n.removeSubscriptionTitle(sub.name),
+    body: l10n.removeSubscriptionBody(count),
+    action: l10n.actionRemove,
   );
-  if (confirmed ?? false) await controller.removeSubscription(sub);
+  if (confirmed) await controller.removeSubscription(sub);
 }
 
 class _SubscriptionSheet extends StatefulWidget {
@@ -1320,7 +1730,7 @@ class _SubscriptionSheetState extends State<_SubscriptionSheet> {
       children: [
         for (final Subscription sub in controller.subscriptions)
           ListTile(
-            isThreeLine: !sub.usage.isEmpty,
+            isThreeLine: !sub.usage.isEmpty || sub.announce != null,
             leading: const Icon(Icons.cloud_outlined),
             title: Text(sub.name),
             subtitle: Column(
@@ -1335,6 +1745,16 @@ class _SubscriptionSheetState extends State<_SubscriptionSheet> {
                   overflow: TextOverflow.ellipsis,
                 ),
                 if (!sub.usage.isEmpty) _Quota(usage: sub.usage),
+                if (sub.announce case final notice?)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      notice,
+                      maxLines: 4,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
+                    ),
+                  ),
                 if (_errors[sub.id] case final error?)
                   Padding(
                     padding: const EdgeInsets.only(top: 4),
@@ -1359,16 +1779,73 @@ class _SubscriptionSheetState extends State<_SubscriptionSheet> {
                   tooltip: l10n.actionRefresh,
                   onPressed: _refreshing.contains(sub.id) ? null : () => _refresh(sub),
                 ),
-                IconButton(
-                  icon: const Icon(Icons.delete_outline),
-                  tooltip: l10n.actionRemove,
-                  onPressed: () => _confirmRemoveSubscription(context, controller, sub),
+                PopupMenuButton<_SubscriptionAction>(
+                  onSelected: (action) => _act(sub, action),
+                  itemBuilder: (context) => [
+                    if (sub.supportUrl != null)
+                      PopupMenuItem(
+                        value: _SubscriptionAction.support,
+                        child: ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: const Icon(Icons.support_agent_outlined),
+                          title: Text(l10n.subscriptionSupport),
+                        ),
+                      ),
+                    CheckedPopupMenuItem(
+                      value: _SubscriptionAction.deviceId,
+                      checked: sub.hwid != null,
+                      child: ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(l10n.subscriptionDeviceId),
+                        subtitle: Text(l10n.subscriptionDeviceIdBody),
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: _SubscriptionAction.remove,
+                      child: ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.delete_outline),
+                        title: Text(l10n.actionRemove),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
           ),
       ],
     );
+  }
+
+  Future<void> _act(Subscription sub, _SubscriptionAction action) async {
+    final controller = TunnelScope.read(context);
+    switch (action) {
+      case _SubscriptionAction.support:
+        final messenger = ScaffoldMessenger.of(context);
+        final failed = AppLocalizations.of(context).linkOpenFailed;
+        final opened = await TunnelChannel.instance
+            .openLink(sub.supportUrl!)
+            .catchError((Object _) => false);
+        if (!opened) messenger.showSnackBar(SnackBar(content: Text(failed)));
+      case _SubscriptionAction.deviceId:
+        final l10n = AppLocalizations.of(context);
+        final on = sub.hwid == null;
+        if (on) {
+          setState(() {
+            _refreshing.add(sub.id);
+            _errors.remove(sub.id);
+          });
+        }
+        final done = await controller.setSubscriptionHwid(sub, on);
+        if (!mounted) return;
+        final error = done ? null : controller.takeActionError();
+        setState(() {
+          _refreshing.remove(sub.id);
+          if (error != null) _errors[sub.id] = describeError(l10n, error);
+        });
+      case _SubscriptionAction.remove:
+        await _confirmRemoveSubscription(context, controller, sub);
+    }
   }
 
   static String _hostOf(String url) => Uri.tryParse(url)?.host ?? url;

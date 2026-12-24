@@ -124,7 +124,8 @@ class WireGuardConfig {
       addresses: addresses,
       mtu: int.tryParse(iface['mtu'] ?? '') ?? defaultMtu,
       keepalive: int.tryParse(peer['persistentkeepalive'] ?? '') ?? 0,
-      reserved: const [],
+      // Written by some providers under either section.
+      reserved: _reserved(peer['reserved'] ?? iface['reserved'] ?? ''),
       // Handed to the third core verbatim. The sing-box side of this server is only
       // ever the loopback SOCKS port that core opens.
       amneziaConf: _isAmnezia(iface) ? source : null,

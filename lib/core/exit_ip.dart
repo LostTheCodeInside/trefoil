@@ -34,28 +34,36 @@ class ExitIpProbe {
   /// Returns null when the lookup fails, which is an ordinary outcome — offline, or
   /// a tunnel that is up but not yet passing traffic.
   Future<ExitIp?> lookup() async {
-    final client = HttpClient()..connectionTimeout = timeout;
+    HttpClient? client;
     try {
-      final request = await client.getUrl(Uri.parse(endpoint)).timeout(timeout);
-      final response = await request.close().timeout(timeout);
-      if (response.statusCode != HttpStatus.ok) return null;
-
-      var received = 0;
-      final body = await response
-          .map((chunk) {
-            received += chunk.length;
-            if (received > maxBytes) throw const HttpException('response too large');
-            return chunk;
-          })
-          .transform(const SystemEncoding().decoder)
-          .join()
-          .timeout(timeout);
-      return parse(body);
+      client = HttpClient();
+      client.connectionTimeout = timeout;
+      // One deadline covers DNS, the connection and the whole response, including
+      // a slow stream that keeps sending a byte just before each timeout.
+      return await _read(client).timeout(timeout);
     } catch (_) {
       return null;
     } finally {
-      client.close(force: true);
+      client?.close(force: true);
     }
+  }
+
+  Future<ExitIp?> _read(HttpClient client) async {
+    final request = await client.getUrl(Uri.parse(endpoint));
+    request.followRedirects = false;
+    final response = await request.close();
+    if (response.statusCode != HttpStatus.ok) return null;
+
+    var received = 0;
+    final body = await response
+        .map((chunk) {
+          received += chunk.length;
+          if (received > maxBytes) throw const HttpException('response too large');
+          return chunk;
+        })
+        .transform(const SystemEncoding().decoder)
+        .join();
+    return parse(body);
   }
 
   /// Exposed for tests. Returns null when the body carries no address.
@@ -71,6 +79,9 @@ class ExitIpProbe {
     // "XX" is what Cloudflare reports when it cannot place the address; showing it
     // would read as a country.
     final country = fields['loc'] ?? '';
-    return ExitIp(address: address, country: country == 'XX' ? '' : country);
+    return ExitIp(
+      address: address,
+      country: country != 'XX' && RegExp(r'^[A-Z]{2}$').hasMatch(country) ? country : '',
+    );
   }
 }

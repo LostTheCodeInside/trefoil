@@ -3,6 +3,7 @@ import 'package:yaml/yaml.dart';
 import 'outbound.dart';
 import 'server_check.dart';
 import 'share_link.dart';
+import 'wireguard_config.dart';
 
 /// Reads the `proxies:` list out of a Clash or Clash.Meta configuration.
 ///
@@ -71,6 +72,10 @@ class ClashConfig {
     final name = _str(p['name']).isEmpty ? server : _str(p['name']);
     final type = _str(p['type']).toLowerCase();
 
+    // Read through the .conf parser, which already knows both WireGuard and its
+    // AmneziaWG obfuscation, rather than a second copy of that knowledge here.
+    if (type == 'wireguard' || type == 'wg') return _wireguard(p, name, server, port);
+
     final json = switch (type) {
       'ss' || 'shadowsocks' => _shadowsocks(p, server, port),
       'vmess' => _vmess(p, server, port),
@@ -82,7 +87,7 @@ class ClashConfig {
       'anytls' => _anytls(p, server, port),
       'socks5' || 'socks' => _socks(p, server, port),
       'http' || 'https' => _http(p, server, port),
-      // ssr, ssh, wireguard, snell and the rest: either the bundled cores cannot
+      // ssr, ssh, snell and the rest: either the bundled cores cannot
       // run them, or they are not an outbound in sing-box at all. Skipped, so the
       // rest of the list still imports.
       _ => null,
@@ -374,7 +379,9 @@ class ClashConfig {
         if (_opt(p, 'grpc-opts', 'grpc-service-name') case final name when name.isNotEmpty)
           'service_name': name,
       },
-      'h2' || 'http' => _h2(p),
+      'h2' => _h2(p),
+      // In Clash `http` is HTTP/1.1 dressed TCP with its own options, not HTTP/2.
+      'http' => _http1(p),
       'httpupgrade' => {
         'type': 'httpupgrade',
         if (_opt(p, 'httpupgrade-opts', 'host') case final host when host.isNotEmpty) 'host': host,
@@ -400,6 +407,66 @@ class ClashConfig {
         'early_data_header_name': _str(map['early-data-header-name']),
     };
   }
+
+  static Map<String, Object?> _http1(Map<String, Object?> p) {
+    final options = p['http-opts'];
+    final map = options is Map ? options.cast<String, Object?>() : const <String, Object?>{};
+    // Lists in Clash; sing-box takes one path and a list of hosts.
+    final path = map['path'];
+    final headers = map['headers'];
+    final host = headers is Map
+        ? headers.entries.where((e) => '${e.key}'.toLowerCase() == 'host').firstOrNull?.value
+        : null;
+    final firstPath = path is List && path.isNotEmpty ? _str(path.first) : _str(path);
+    return {
+      'type': 'http',
+      if (_str(map['method']).isNotEmpty) 'method': _str(map['method']),
+      if (firstPath.isNotEmpty) 'path': firstPath,
+      if (host is List && host.isNotEmpty) 'host': [for (final item in host) _str(item)],
+      if (host is String && host.isNotEmpty) 'host': [host],
+    };
+  }
+
+  /// A `wireguard` proxy, AmneziaWG options included, written out as the .conf it
+  /// describes and read back with [WireGuardConfig.parseConf].
+  static Outbound? _wireguard(Map<String, Object?> p, String name, String server, int port) {
+    final address = [
+      for (final key in const ['ip', 'ipv6'])
+        if (_str(p[key]) case final ip when ip.isNotEmpty) ip.contains('/') ? ip : _hostPrefix(ip),
+    ];
+    final reserved = p['reserved'];
+    final amnezia = p['amnezia-wg-option'];
+    final conf = StringBuffer()
+      ..writeln('[Interface]')
+      ..writeln('PrivateKey = ${_str(p['private-key'])}')
+      ..writeln('Address = ${address.join(', ')}');
+    if (_int(p['mtu']) > 0) conf.writeln('MTU = ${_int(p['mtu'])}');
+    if (amnezia is Map) {
+      for (final entry in amnezia.entries) {
+        final key = '${entry.key}'.toLowerCase();
+        if (WireGuardConfig.amneziaKeys.contains(key)) conf.writeln('$key = ${_str(entry.value)}');
+      }
+    }
+    conf
+      ..writeln('[Peer]')
+      ..writeln('PublicKey = ${_str(p['public-key'])}')
+      ..writeln('Endpoint = ${server.contains(':') ? '[$server]' : server}:$port')
+      ..writeln('AllowedIPs = 0.0.0.0/0, ::/0');
+    if (_str(p['pre-shared-key']).isNotEmpty) {
+      conf.writeln('PresharedKey = ${_str(p['pre-shared-key'])}');
+    }
+    if (reserved is List) {
+      conf.writeln('Reserved = ${reserved.map(_str).join(',')}');
+    } else if (_str(reserved).isNotEmpty) {
+      conf.writeln('Reserved = ${_str(reserved)}');
+    }
+    if (_int(p['persistent-keepalive']) > 0) {
+      conf.writeln('PersistentKeepalive = ${_int(p['persistent-keepalive'])}');
+    }
+    return WireGuardConfig.parseConf(conf.toString(), name: name);
+  }
+
+  static String _hostPrefix(String ip) => ip.contains(':') ? '$ip/128' : '$ip/32';
 
   static Map<String, Object?> _h2(Map<String, Object?> p) {
     final options = p['h2-opts'];

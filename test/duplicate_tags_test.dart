@@ -141,6 +141,16 @@ void main() {
 
     String url(String path) => 'http://127.0.0.1:${http.port}/$path';
 
+    test('a backup cannot grant permission to check the IP before connecting', () async {
+      final store = ProfileStore(directory: dir);
+      final backup = store.encode(
+        ProfileData(ipRoute: true, settings: ConfigBuilder(routing: const RoutingSettings())),
+      );
+      await controller.importBackup(jsonEncode(backup), '');
+      expect(controller.ipRoute, isFalse);
+      expect((await store.load()).ipRoute, isFalse);
+    });
+
     test('a partial refresh keeps the reminder until every subscription succeeds', () async {
       final store = ProfileStore(directory: dir);
       final legacy = ProfileData(

@@ -1,10 +1,13 @@
 import 'package:flutter/material.dart';
 
 import '../core/profile/config_builder.dart';
+import '../core/profile/profile_store.dart';
 import '../core/tunnel_channel.dart';
 import '../l10n/app_localizations.dart';
 import '../main.dart';
 import 'app_shell.dart';
+import 'app_theme.dart';
+import 'word_safe_text.dart';
 import 'crash_log_screen.dart';
 import 'settings_widgets.dart';
 
@@ -152,12 +155,22 @@ class _GeneralSettingsScreenState extends State<GeneralSettingsScreen> with Widg
               if (choice != null) await controller.setThemeMode(choice);
             },
           ),
+          const _PalettePicker(),
+          // The IP route needs the exit address too, so while it is shown this switch
+          // is on and cannot be turned off here; the route has its own switch below.
           SwitchListTile(
-            value: controller.autoCheckIp,
+            value: controller.autoCheckIp || controller.ipRoute,
             secondary: const Icon(Icons.public),
             title: Text(l10n.autoCheckIp),
             subtitle: Text(l10n.autoCheckIpBody),
-            onChanged: controller.setAutoCheckIp,
+            onChanged: controller.ipRoute ? null : controller.setAutoCheckIp,
+          ),
+          SwitchListTile(
+            value: controller.ipRoute,
+            secondary: const Icon(Icons.route_outlined),
+            title: Text(l10n.ipRoute),
+            subtitle: WordSafeText(l10n.ipRouteBody),
+            onChanged: controller.setIpRoute,
           ),
           SettingsTile(
             icon: Icons.speed,
@@ -437,4 +450,123 @@ class _GeneralSettingsScreenState extends State<GeneralSettingsScreen> with Widg
     ThemeMode.light => l10n.themeLight,
     ThemeMode.dark => l10n.themeDark,
   };
+}
+
+class _PalettePicker extends StatelessWidget {
+  const _PalettePicker();
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = TunnelScope.of(context);
+    final l = AppLocalizations.of(context);
+    final scheme = Theme.of(context).colorScheme;
+    String label(AppPalette palette) => switch (palette) {
+      AppPalette.system => l.paletteDevice,
+      AppPalette.indigo => l.paletteIndigo,
+      AppPalette.ocean => l.paletteOcean,
+      AppPalette.mint => l.paletteMint,
+      AppPalette.amber => l.paletteAmber,
+      AppPalette.rose => l.paletteRose,
+    };
+
+    final device = DeviceColors.of(context);
+    // A palette saved on a phone that had device colors still shows as chosen
+    // under the name it looks like here.
+    final current = controller.palette == AppPalette.system && !device
+        ? AppPalette.indigo
+        : controller.palette;
+
+    Widget option(AppPalette choice) {
+      final selected = current == choice;
+      final system = choice == AppPalette.system;
+      final colors = system ? scheme : choice.colors(scheme.brightness);
+      return Semantics(
+        label: label(choice),
+        selected: selected,
+        inMutuallyExclusiveGroup: true,
+        button: true,
+        child: Tooltip(
+          message: label(choice),
+          excludeFromSemantics: true,
+          child: InkResponse(
+            customBorder: const CircleBorder(),
+            onTap: () => controller.setPalette(choice),
+            child: AnimatedContainer(
+              width: 48,
+              height: 48,
+              duration: MediaQuery.disableAnimationsOf(context)
+                  ? Duration.zero
+                  : const Duration(milliseconds: 160),
+              padding: const EdgeInsets.all(3),
+              decoration: ShapeDecoration(
+                shape: CircleBorder(
+                  side: BorderSide(
+                    color: selected ? colors.primary : Colors.transparent,
+                    width: 2.5,
+                  ),
+                ),
+              ),
+              child: ClipOval(
+                child: system
+                    ? ColoredBox(
+                        color: selected ? colors.primary : colors.surfaceContainerHighest,
+                        child: Icon(
+                          Icons.wallpaper_rounded,
+                          size: 21,
+                          color: selected ? colors.onPrimary : colors.onSurfaceVariant,
+                        ),
+                      )
+                    : selected
+                    ? ColoredBox(
+                        color: colors.primary,
+                        child: Icon(Icons.check_rounded, color: colors.onPrimary),
+                      )
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Expanded(child: ColoredBox(color: colors.primary)),
+                          Expanded(
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Expanded(child: ColoredBox(color: colors.primaryContainer)),
+                                Expanded(child: ColoredBox(color: colors.tertiary)),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      children: [
+        ListTile(
+          leading: const Icon(Icons.palette_outlined),
+          title: Text(l.colorPalette),
+          subtitle: Text(label(current)),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 400),
+            child: SizedBox(
+              width: double.infinity,
+              child: Wrap(
+                alignment: WrapAlignment.spaceEvenly,
+                children: [
+                  for (final palette in AppPalette.values)
+                    if (palette != AppPalette.system || device) option(palette),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
 }

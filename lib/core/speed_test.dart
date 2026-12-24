@@ -110,6 +110,9 @@ class SpeedTest {
     try {
       final request = await client.getUrl(Uri.parse(downloadUrl)).timeout(patience);
       final response = await request.close().timeout(patience);
+      // A block page or a 403 is bytes too, and would be timed as the link's speed.
+      // Left unread: the client is force-closed below.
+      if (response.statusCode ~/ 100 != 2) return null;
       final began = DateTime.now();
       var received = 0;
       final done = Completer<void>();

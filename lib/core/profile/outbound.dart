@@ -160,6 +160,10 @@ class Outbound {
 
   Outbound withTag(String newTag) => copyWith(tag: newTag);
 
+  /// The outbound tags the config builder generates itself (`ConfigBuilder.proxyTag`,
+  /// `autoTag`, `directTag`, `warpTag`), which no server may have.
+  static const reservedTags = {'proxy', 'auto', 'direct', 'warp'};
+
   /// The list with every repeated tag renamed: "X", "X (2)", "X (3)".
   ///
   /// Tags become sing-box outbound tags, and a single repeat makes the core reject
@@ -168,10 +172,14 @@ class Outbound {
   /// subscription also lists. Earlier entries keep their names and a new name is
   /// never one another entry already has, so the selected server and the rules that
   /// point at servers stay where they were.
+  ///
+  /// The tags the config gives its own outbounds count as taken before the first
+  /// server: a server called "proxy" is a common name for a custom outbound, and it
+  /// would collide with the selector of that name.
   static List<Outbound> withUniqueTags(List<Outbound> servers) {
     final names = {for (final server in servers) server.tag};
-    if (names.length == servers.length) return servers;
-    final seen = <String>{};
+    if (names.length == servers.length && !names.any(reservedTags.contains)) return servers;
+    final seen = <String>{...reservedTags};
     return [
       for (final server in servers)
         if (seen.add(server.tag)) server else server.withTag(_freeName(server.tag, names, seen)),

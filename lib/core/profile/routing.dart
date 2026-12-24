@@ -92,8 +92,40 @@ enum RuleMatch {
       RuleMatch.port => _isPort(trimmed),
       RuleMatch.portRange => _isPortRange(trimmed),
       RuleMatch.domainRegex => _isRegex(trimmed),
+      RuleMatch.ipCidr => _isCidr(trimmed),
       _ => true,
     };
+  }
+
+  static final _ipv4 = RegExp(
+    r'^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$',
+  );
+
+  /// An address or a prefix as Go's netip reads them, which is how sing-box takes
+  /// `ip_cidr`: no leading zeros in an IPv4 byte or in the length, no zone.
+  static bool _isCidr(String value) {
+    final slash = value.indexOf('/');
+    final address = slash < 0 ? value : value.substring(0, slash);
+    final int bits;
+    if (_ipv4.hasMatch(address)) {
+      bits = 32;
+    } else if (address.contains(':') && !address.contains('%')) {
+      try {
+        Uri.parseIPv6Address(address);
+      } on FormatException {
+        return false;
+      }
+      // An IPv4 tail ("::ffff:1.2.3.4") is held to the same rules.
+      final tail = address.substring(address.lastIndexOf(':') + 1);
+      if (tail.contains('.') && !_ipv4.hasMatch(tail)) return false;
+      bits = 128;
+    } else {
+      return false;
+    }
+    if (slash < 0) return true;
+    final length = value.substring(slash + 1);
+    if (!RegExp(r'^(0|[1-9]\d{0,2})$').hasMatch(length)) return false;
+    return int.parse(length) <= bits;
   }
 
   static bool _isPort(String value) {
@@ -116,14 +148,71 @@ enum RuleMatch {
     return true;
   }
 
+  /// Whether sing-box's regexp (Go's RE2) compiles [value].
+  ///
+  /// Dart's own RegExp is the base check, for brackets and quantifiers, but it takes
+  /// things RE2 refuses, and one refused pattern fails the whole config: lookaround,
+  /// backreferences, escapes Go does not know (`\Z`, `\e`), `\b` in a class, and
+  /// counts over 1000. Stricter the other way round costs little: a Go-only form
+  /// such as a leading `(?i)` is turned away here and has a plain spelling.
   static bool _isRegex(String value) {
     try {
       RegExp(value);
-      return true;
     } on FormatException {
       return false;
     }
+    if (RegExp(r'\(\?(<?[=!]|>)').hasMatch(_withoutEscapes(value))) return false;
+    for (final count in RegExp(r'\{(\d+)(?:,(\d*))?\}').allMatches(value)) {
+      for (final n in [count[1], count[2]]) {
+        if (n != null && n.isNotEmpty && int.parse(n) > 1000) return false;
+      }
+    }
+    var inClass = false;
+    for (var i = 0; i < value.length; i++) {
+      final c = value[i];
+      if (c == '[' && !inClass) {
+        inClass = true;
+        // A ']' right after '[' or '[^' is a literal, not the end.
+        if (i + 1 < value.length && value[i + 1] == '^') i++;
+        if (i + 1 < value.length && value[i + 1] == ']') i++;
+        continue;
+      }
+      if (c == ']' && inClass) {
+        inClass = false;
+        continue;
+      }
+      if (c != r'\') continue;
+      if (i + 1 >= value.length) return false;
+      final e = value[++i];
+      if (!RegExp(r'[A-Za-z0-9]').hasMatch(e)) continue;
+      switch (e) {
+        case 'Q':
+          // Literal up to \E or the end.
+          final end = value.indexOf(r'\E', i + 1);
+          if (end < 0) return true;
+          i = end + 1;
+        case 'p' || 'P':
+          final name = RegExp(r'^([A-Za-z]|\{\^?[A-Za-z_]+\})');
+          if (!name.hasMatch(value.substring(i + 1))) return false;
+        case 'x':
+          final code = RegExp(r'^([0-9A-Fa-f]{2}|\{[0-9A-Fa-f]+\})');
+          if (!code.hasMatch(value.substring(i + 1))) return false;
+        case '0':
+          break;
+        case '1' || '2' || '3' || '4' || '5' || '6' || '7':
+          // Octal to Go, but alone it is a backreference, which RE2 does not have.
+          if (i + 1 >= value.length || !'01234567'.contains(value[i + 1])) return false;
+        case 'b' || 'B' || 'A' || 'z' when inClass:
+          return false;
+        default:
+          if (!'ABDSWabdfnrstvwz'.contains(e)) return false;
+      }
+    }
+    return true;
   }
+
+  /// [value] with every escaped character blanked, so `\(?=` is not read as lookahead.
+  static String _withoutEscapes(String value) => value.replaceAll(RegExp(r'\\.'), '__');
 
   static RuleMatch parse(Object? raw) =>
       RuleMatch.values.firstWhere((e) => e.name == raw, orElse: () => RuleMatch.domainSuffix);

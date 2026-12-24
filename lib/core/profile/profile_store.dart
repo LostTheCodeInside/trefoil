@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 import 'dart:io';
 import 'dart:isolate';
 
@@ -107,6 +108,10 @@ class Subscription {
     required this.url,
     this.updatedAt,
     this.usage = const SubscriptionUsage(),
+    this.updateInterval,
+    this.supportUrl,
+    this.announce,
+    this.hwid,
   });
 
   final String id;
@@ -114,17 +119,77 @@ class Subscription {
   final String url;
   final DateTime? updatedAt;
 
+  /// Where the provider says to ask for help (`support-url`), already checked to be
+  /// a web or Telegram link.
+  final String? supportUrl;
+
+  /// The provider's current notice (`announce`), shown with the subscription.
+  final String? announce;
+
+  /// The device ID sent as `x-hwid`, or null while the user has not turned it on.
+  ///
+  /// Some panels limit how many devices a subscription serves and refuse a fetch
+  /// without one. It is random and minted per subscription, so two providers cannot
+  /// match the same phone by it, and it says nothing about the device itself.
+  final String? hwid;
+
+  /// A fresh [hwid]: 32 hex digits, inside what panels accept (10 to 64 of
+  /// `[a-zA-Z0-9=-]`).
+  static String newHwid() {
+    final random = Random.secure();
+    return List.generate(16, (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+  }
+
+  /// How often the provider asks to be fetched (`profile-update-interval`), or null
+  /// when it does not say.
+  final Duration? updateInterval;
+
   /// Last reported quota. Kept between refreshes so it survives going offline.
   final SubscriptionUsage usage;
 
-  Subscription copyWith({String? name, DateTime? updatedAt, SubscriptionUsage? usage}) =>
-      Subscription(
-        id: id,
-        name: name ?? this.name,
-        url: url,
-        updatedAt: updatedAt ?? this.updatedAt,
-        usage: usage ?? this.usage,
-      );
+  Subscription copyWith({
+    String? name,
+    DateTime? updatedAt,
+    SubscriptionUsage? usage,
+    Duration? updateInterval,
+  }) => Subscription(
+    id: id,
+    name: name ?? this.name,
+    url: url,
+    updatedAt: updatedAt ?? this.updatedAt,
+    usage: usage ?? this.usage,
+    updateInterval: updateInterval ?? this.updateInterval,
+    supportUrl: supportUrl,
+    announce: announce,
+    hwid: hwid,
+  );
+
+  /// This subscription as the provider describes it after a fetch. What it no
+  /// longer reports is cleared: a notice taken down should not stay up here.
+  Subscription withProviderInfo({String? supportUrl, String? announce}) => Subscription(
+    id: id,
+    name: name,
+    url: url,
+    updatedAt: updatedAt,
+    usage: usage,
+    updateInterval: updateInterval,
+    supportUrl: supportUrl,
+    announce: announce,
+    hwid: hwid,
+  );
+
+  /// With the device ID turned on (a new one) or off.
+  Subscription withHwid(bool on) => Subscription(
+    id: id,
+    name: name,
+    url: url,
+    updatedAt: updatedAt,
+    usage: usage,
+    updateInterval: updateInterval,
+    supportUrl: supportUrl,
+    announce: announce,
+    hwid: on ? hwid ?? newHwid() : null,
+  );
 
   Map<String, Object?> toJson() => {
     'id': id,
@@ -132,6 +197,10 @@ class Subscription {
     'url': url,
     'updatedAt': updatedAt?.toIso8601String(),
     'usage': usage.toJson(),
+    'updateIntervalHours': ?updateInterval?.inHours,
+    'supportUrl': ?supportUrl,
+    'announce': ?announce,
+    'hwid': ?hwid,
   };
 
   factory Subscription.fromJson(Map<String, Object?> map) => Subscription(
@@ -142,7 +211,28 @@ class Subscription {
     usage: map['usage'] == null
         ? const SubscriptionUsage()
         : SubscriptionUsage.fromJson((map['usage'] as Map).cast<String, Object?>()),
+    updateInterval: SubscriptionFetcher.intervalOf('${map['updateIntervalHours'] ?? ''}'),
+    // Checked again on the way in: the profile can come from a backup.
+    supportUrl: SubscriptionFetcher.supportUrlOf(map['supportUrl'] as String?),
+    announce: SubscriptionFetcher.textOf(map['announce'] as String?, 300),
+    hwid: switch (map['hwid']) {
+      final String id when RegExp(r'^[a-zA-Z0-9=-]{10,64}$').hasMatch(id) => id,
+      _ => null,
+    },
   );
+}
+
+/// Stable names in the profile. Missing and unknown choices use the device palette.
+enum AppPalette {
+  system,
+  indigo,
+  ocean,
+  mint,
+  amber,
+  rose;
+
+  static AppPalette parse(Object? value) =>
+      values.firstWhere((choice) => choice.name == value, orElse: () => system);
 }
 
 /// Everything the app persists: servers, subscriptions, and which server is selected.
@@ -159,8 +249,10 @@ class ProfileData {
     this.settings,
     this.localeCode,
     this.themeModeName = 'system',
+    this.palette = AppPalette.system,
     this.hapticFeedback = true,
     this.autoCheckIp = false,
+    this.ipRoute = false,
     this.crashReports = false,
     this.insecureDownloads = false,
     this.damaged = false,
@@ -189,6 +281,7 @@ class ProfileData {
   /// `system`, `light` or `dark`. Stored as a name rather than an index so a
   /// reordering of the enum cannot silently change what an existing profile means.
   final String themeModeName;
+  final AppPalette palette;
 
   /// A short tick on connect, disconnect and mode changes.
   final bool hapticFeedback;
@@ -199,6 +292,9 @@ class ProfileData {
   /// behalf of someone who chose this app specifically to control where their traffic
   /// goes. Worth having, worth asking for.
   final bool autoCheckIp;
+
+  /// Explicit permission to check the country before starting the tunnel too.
+  final bool ipRoute;
 
   /// Record uncaught errors to a local file.
   ///
@@ -235,8 +331,10 @@ class ProfileData {
     ConfigBuilder? settings,
     String? localeCode,
     String? themeModeName,
+    AppPalette? palette,
     bool? hapticFeedback,
     bool? autoCheckIp,
+    bool? ipRoute,
     bool? crashReports,
     bool? insecureDownloads,
     bool clearLocale = false,
@@ -250,8 +348,10 @@ class ProfileData {
     // locale it is also a real value — follow the system.
     localeCode: clearLocale ? null : (localeCode ?? this.localeCode),
     themeModeName: themeModeName ?? this.themeModeName,
+    palette: palette ?? this.palette,
     hapticFeedback: hapticFeedback ?? this.hapticFeedback,
     autoCheckIp: autoCheckIp ?? this.autoCheckIp,
+    ipRoute: ipRoute ?? this.ipRoute,
     crashReports: crashReports ?? this.crashReports,
     insecureDownloads: insecureDownloads ?? this.insecureDownloads,
     damaged: damaged,
@@ -305,8 +405,10 @@ class ProfileStore {
     'settings': data.settings?.toJson(),
     'localeCode': data.localeCode,
     'themeMode': data.themeModeName,
+    if (data.palette != AppPalette.system) 'palette': data.palette.name,
     'hapticFeedback': data.hapticFeedback,
     'autoCheckIp': data.autoCheckIp,
+    if (data.ipRoute) 'ipRoute': true,
     'crashReports': data.crashReports,
     'insecureDownloads': data.insecureDownloads,
   };
@@ -356,8 +458,10 @@ class ProfileStore {
       ),
       localeCode: attempt(() => map['localeCode'] as String?),
       themeModeName: attempt(() => map['themeMode'] as String?) ?? 'system',
+      palette: AppPalette.parse(map['palette']),
       hapticFeedback: attempt(() => map['hapticFeedback'] as bool?) ?? true,
       autoCheckIp: attempt(() => map['autoCheckIp'] as bool?) ?? false,
+      ipRoute: attempt(() => map['ipRoute'] as bool?) ?? false,
       crashReports: attempt(() => map['crashReports'] as bool?) ?? false,
       insecureDownloads: attempt(() => map['insecureDownloads'] as bool?) ?? false,
       damaged: problems != null && problems.isNotEmpty,
@@ -512,11 +616,60 @@ class SubscriptionFetcher {
   /// never stops sending -- takes the app down with an out-of-memory kill.
   static const maxBodyBytes = 8 * 1024 * 1024;
 
-  /// The servers, plus whatever quota the provider reported alongside them.
-  Future<({List<Outbound> servers, SubscriptionUsage usage})> fetch(
-    String url, {
-    required String subscriptionId,
-  }) async {
+  /// `profile-update-interval`, in hours. Held between an hour and a week: under an
+  /// hour would fetch on every check, and a provider that says a month still rotates
+  /// servers now and then.
+  static Duration? intervalOf(String? header) {
+    final hours = int.tryParse(header?.trim() ?? '');
+    if (hours == null || hours <= 0) return null;
+    return Duration(hours: hours.clamp(1, 7 * 24));
+  }
+
+  /// A header's text. Panels send anything outside ASCII as `base64:` and the
+  /// rest as it is. Cut to [max] characters, and null when empty or undecodable.
+  static String? textOf(String? header, int max) {
+    var value = header?.trim() ?? '';
+    if (value.toLowerCase().startsWith('base64:')) {
+      try {
+        final encoded = value.substring(7).trim().replaceAll('-', '+').replaceAll('_', '/');
+        value = utf8.decode(base64.decode(base64.normalize(encoded))).trim();
+      } on FormatException {
+        return null;
+      }
+    }
+    // Control characters would let a provider break the line the text is shown in.
+    value = value.replaceAll(RegExp(r'[\u0000-\u001f\u007f]+'), ' ').trim();
+    if (value.isEmpty) return null;
+    return value.length > max ? '${value.substring(0, max)}…' : value;
+  }
+
+  /// `support-url`, only when it opens a web page or a Telegram chat. Anything else
+  /// a provider names (an intent, a file, a content URI) is dropped here.
+  static String? supportUrlOf(String? header) {
+    final value = header?.trim() ?? '';
+    if (value.isEmpty || value.length > 2048) return null;
+    final uri = Uri.tryParse(value);
+    if (uri == null || !const {'https', 'http', 'tg'}.contains(uri.scheme.toLowerCase())) {
+      return null;
+    }
+    if (uri.scheme != 'tg' && uri.host.isEmpty) return null;
+    return value;
+  }
+
+  /// The servers, plus whatever quota, refresh interval and description the
+  /// provider reported alongside them. With [hwid], the device ID panels that
+  /// count devices ask for.
+  Future<
+    ({
+      List<Outbound> servers,
+      SubscriptionUsage usage,
+      Duration? interval,
+      String? title,
+      String? supportUrl,
+      String? announce,
+    })
+  >
+  fetch(String url, {required String subscriptionId, String? hwid}) async {
     final client = HttpClient()..connectionTimeout = timeout;
     if (allowInsecure) client.badCertificateCallback = (_, _, _) => true;
     try {
@@ -524,6 +677,11 @@ class SubscriptionFetcher {
       // Some providers serve a different body, or refuse entirely, without a
       // recognised client user-agent.
       request.headers.set(HttpHeaders.userAgentHeader, 'Trefoil/1.0 (sing-box)');
+      if (hwid != null) {
+        request.headers
+          ..set('x-hwid', hwid)
+          ..set('x-device-os', 'Android');
+      }
       final response = await request.close().timeout(timeout);
       if (response.statusCode != HttpStatus.ok) {
         throw SubscriptionException.http(response.statusCode);
@@ -546,7 +704,14 @@ class SubscriptionFetcher {
           .timeout(timeout);
       final servers = await _parseOffThread(body, subscriptionId);
       if (servers.isEmpty) throw const SubscriptionException.empty();
-      return (servers: servers, usage: usage);
+      return (
+        servers: servers,
+        usage: usage,
+        interval: intervalOf(response.headers.value('profile-update-interval')),
+        title: textOf(response.headers.value('profile-title'), 64),
+        supportUrl: supportUrlOf(response.headers.value('support-url')),
+        announce: textOf(response.headers.value('announce'), 300),
+      );
     } finally {
       client.close(force: true);
     }

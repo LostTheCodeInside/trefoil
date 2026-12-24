@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -6,305 +7,418 @@ import '../core/tunnel_status.dart';
 import '../l10n/app_localizations.dart';
 import '../main.dart';
 import 'app_shell.dart';
+import 'word_safe_text.dart';
 
-/// Throughput over the last minute or so, drawn as a mirrored area.
-///
-/// Download runs above the centre line and upload below it, which makes position —
-/// not hue — the thing that separates the two series. That matters here more than it
-/// usually would: the palette follows the wallpaper on Android 12+, and the usage
-/// screen already documents that its primary and tertiary can land close enough that
-/// even full-colour vision struggles to tell a pair of bars apart. Two halves of one
-/// hue cannot run into that.
-///
-/// The x axis is deliberately unlabelled. Samples arrive when the core reports, and
-/// the reporting interval is a user setting between one and ten seconds, so the width
-/// of this window is not a fixed number of seconds and claiming one would be a lie.
-/// The shape and the peak are what the chart is for.
+typedef _Reading = ({int ms, int down, int up});
+
+/// The reporting interval can vary during a session. Space samples by elapsed
+/// time, and keep the history alive when the chart is collapsed or offstage.
 class SpeedChart extends StatefulWidget {
-  const SpeedChart({super.key});
-
-  /// Long enough to show a burst rise and fall, short enough that each sample keeps
-  /// a pixel or two of its own on a phone.
-  static const samples = 60;
-
-  /// The smallest full-scale reading, so an idle tunnel draws a flat line instead of
-  /// amplifying a few hundred bytes of keepalive into a mountain range.
-  static const floor = 64 * 1024.0;
-
+  const SpeedChart({super.key, required this.expanded, required this.onToggle});
+  final bool expanded;
+  final VoidCallback onToggle;
   @override
   State<SpeedChart> createState() => _SpeedChartState();
 }
 
 class _SpeedChartState extends State<SpeedChart> {
-  final _down = <double>[];
-  final _up = <double>[];
+  final _clock = Stopwatch()..start();
+  final _history = <_Reading>[];
   late final ValueNotifier<TunnelStatus> _telemetry;
+  StreamSubscription<TrafficSplit>? _subscription;
+  late final AppLifecycleListener _lifecycle;
+  TrafficSplit? _split;
 
   @override
   void initState() {
     super.initState();
     _telemetry = TunnelScope.read(context).telemetry;
     _telemetry.addListener(_sample);
+    // Home builds the chart only once connected, by which time the first reading
+    // has already gone by.
+    _take();
+    _lifecycle = AppLifecycleListener(
+      onResume: () => _setPaused(false),
+      onPause: () => _setPaused(true),
+    );
+  }
+
+  // The proxy/direct split is drawn only in the expanded chart, and the core works
+  // to produce it, so it is asked for only while that chart is on screen.
+  bool _paused = false;
+  bool _shown = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _shown = TickerMode.valuesOf(context).enabled;
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(SpeedChart oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.expanded != widget.expanded) _sync();
+  }
+
+  void _setPaused(bool paused) {
+    _paused = paused;
+    _sync();
+  }
+
+  void _sync() {
+    if (widget.expanded && _shown && !_paused) {
+      _subscription ??= TunnelScope.read(context).channel.trafficSplit
+          .listen((s) => _setSplit(s), onError: (Object _) => _setSplit(null));
+    } else if (_subscription != null) {
+      _stop();
+    }
+  }
+
+  void _setSplit(TrafficSplit? value) {
+    if (!mounted) return;
+    _split = _telemetry.value.stage.isActive ? value : null;
+    if (TickerMode.getValuesNotifier(context).value.enabled) setState(() {});
+  }
+
+  // Called from the framework's own callbacks, each followed by a build, so no
+  // setState here.
+  void _stop() {
+    _subscription?.cancel();
+    _subscription = null;
+    _split = null;
   }
 
   @override
   void dispose() {
     _telemetry.removeListener(_sample);
+    _subscription?.cancel();
+    _lifecycle.dispose();
     super.dispose();
   }
 
   void _sample() {
-    final status = _telemetry.value;
-    // Counters mean nothing without a traffic source attached, and a shape left over
-    // from the last session would otherwise sit here looking live.
-    if (!status.stage.isActive || !status.trafficAvailable) {
-      if (_down.isNotEmpty) setState(_clear);
-      return;
-    }
-    _down.add(status.downlink.toDouble());
-    _up.add(status.uplink.toDouble());
-    if (_down.length > SpeedChart.samples) {
-      _down.removeAt(0);
-      _up.removeAt(0);
-    }
-    // Sampled on every tab, drawn only on this one: the history has to keep up while
-    // another tab is showing, the picture does not. [build] depends on TickerMode,
-    // so coming back into view redraws it with everything gathered meanwhile.
+    _take();
     if (TickerMode.getValuesNotifier(context).value.enabled) setState(() {});
   }
 
-  void _clear() {
-    _down.clear();
-    _up.clear();
+  void _take() {
+    final s = _telemetry.value;
+    if (!s.stage.isActive || !s.trafficAvailable) {
+      _history.clear();
+      _split = null;
+    } else {
+      final now = _clock.elapsedMilliseconds;
+      _history.removeWhere((r) => now - r.ms > 60000);
+      if (_history.length >= 120) _history.removeAt(0);
+      _history.add((ms: now, down: s.downlink, up: s.uplink));
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     TickerMode.valuesOf(context);
     final theme = Theme.of(context);
-    final l10n = AppLocalizations.of(context);
-    // Two points is the least that can draw a segment; below that there is nothing to
-    // show and an empty card reads as broken rather than idle.
-    final ready = _down.length >= 2;
+    final colors = theme.colorScheme;
+    final l = AppLocalizations.of(context);
+    final s = _telemetry.value;
+    final ready = _history.length >= 2;
+    final open = widget.expanded && ready;
+    final samples = List<_Reading>.of(_history);
+    final peak = samples.fold(0, (int p, e) => math.max(p, math.max(e.down, e.up)));
+    final available = s.stage.isActive && s.trafficAvailable;
+    final split = available && open ? _split : null;
+    final muted = theme.textTheme.labelSmall?.copyWith(color: colors.onSurfaceVariant);
+    Widget graph({bool? down}) => RepaintBoundary(
+      child: CustomPaint(
+        painter: _ChartPainter(samples, colors, down),
+        size: Size(double.infinity, down == null ? 92 : 22),
+      ),
+    );
+    Widget stat(bool down) {
+      final color = down ? colors.primary : colors.tertiary;
+      final speed = down ? s.downlink : s.uplink;
+      return Expanded(
+        child: MergeSemantics(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    down ? Icons.south_west_rounded : Icons.north_east_rounded,
+                    color: color,
+                    size: 16,
+                  ),
+                  const SizedBox(width: 5),
+                  Flexible(
+                    child: Text(
+                      down ? l.download : l.upload,
+                      style: theme.textTheme.labelMedium,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  available ? '${formatBytes(speed)}/s' : '—',
+                  semanticsLabel: available ? null : l.noReadingYet,
+                  style: theme.textTheme.titleLarge?.copyWith(
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: -.35,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+              // Under the reading rather than beside the label, where it squeezed
+              // "Download" to "Downlo…" and had about 20 dp to draw in.
+              if (ready && !open) ...[const SizedBox(height: 4), graph(down: down)],
+              if (split != null) ...[
+                const SizedBox(height: 4),
+                _Share(
+                  color: colors.primary,
+                  label: l.actionProxy,
+                  value: '${formatBytes(down ? split.proxyDown : split.proxyUp)}/s',
+                ),
+                _Share(
+                  color: colors.tertiary,
+                  label: l.actionDirect,
+                  value: '${formatBytes(down ? split.directDown : split.directUp)}/s',
+                ),
+              ],
+              if (available && !ready)
+                Text(
+                  l.totalTraffic(formatBytes(down ? s.downlinkTotal : s.uplinkTotal)),
+                  style: muted,
+                ),
+            ],
+          ),
+        ),
+      );
+    }
 
-    return AnimatedSize(
-      duration: const Duration(milliseconds: 250),
-      curve: Curves.easeOutCubic,
-      alignment: Alignment.topCenter,
-      child: !ready
-          ? const SizedBox(width: double.infinity)
-          : Card(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // Both sides give way rather than overflow: at a large font
-                    // size the two no longer fit on a phone's width.
+    return Material(
+      color: colors.surfaceContainer,
+      clipBehavior: Clip.antiAlias,
+      borderRadius: BorderRadius.circular(22),
+      child: AnimatedSize(
+        duration: MediaQuery.disableAnimationsOf(context)
+            ? Duration.zero
+            : const Duration(milliseconds: 280),
+        curve: Curves.easeOutCubic,
+        alignment: Alignment.topCenter,
+        child: Semantics(
+          expanded: ready ? open : null,
+          container: true,
+          explicitChildNodes: true,
+          child: InkWell(
+            onTap: ready ? widget.onToggle : null,
+            child: Padding(
+              padding: const EdgeInsets.all(15),
+              child: Column(
+                children: [
+                  if (ready) ...[
                     Row(
                       children: [
                         Expanded(
-                          child: Text(
-                            l10n.speedChartTitle,
-                            style: theme.textTheme.labelMedium,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
+                          child: WordSafeText(l.speedChartTitle, style: theme.textTheme.titleSmall),
                         ),
-                        const SizedBox(width: 8),
-                        // Named rather than left as a bare figure: it is the only
-                        // scale the chart carries, and an unlabelled rate sitting
-                        // above two live rates reads as a third live rate.
+                        const SizedBox(width: 6),
                         Flexible(
                           child: Text(
-                            l10n.speedChartPeak('${formatBytes(_peak.round())}/s'),
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
-                            ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                            l.speedChartPeak('${formatBytes(peak)}/s'),
+                            style: muted,
                             textAlign: TextAlign.end,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        CircleAvatar(
+                          radius: 14,
+                          backgroundColor: colors.primaryContainer,
+                          child: Icon(
+                            open ? Icons.expand_more : Icons.expand_less,
+                            color: colors.onPrimaryContainer,
+                            size: 20,
                           ),
                         ),
                       ],
                     ),
+                    const SizedBox(height: 12),
+                  ],
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      stat(true),
+                      Container(
+                        margin: const EdgeInsets.symmetric(horizontal: 12),
+                        width: 1,
+                        height: 48,
+                        color: colors.outlineVariant,
+                      ),
+                      stat(false),
+                    ],
+                  ),
+                  if (open) ...[
+                    const SizedBox(height: 14),
+                    graph(),
                     const SizedBox(height: 6),
-                    SizedBox(
-                      height: 96,
-                      child: Stack(
-                        children: [
-                          Positioned.fill(
-                            child: RepaintBoundary(
-                              child: CustomPaint(
-                                painter: _SpeedPainter(
-                                  down: _down,
-                                  up: _up,
-                                  scale: math.max(_peak, SpeedChart.floor),
-                                  capacity: SpeedChart.samples,
-                                  color: theme.colorScheme.primary,
-                                  baseline: theme.colorScheme.outlineVariant,
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      textDirection: TextDirection.ltr,
+                      children: [
+                        Flexible(child: Text(l.speedMinuteAgo, style: muted)),
+                        Flexible(child: Text(l.speedNow, style: muted)),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      spacing: 16,
+                      runSpacing: 5,
+                      children: [
+                        for (final down in [true, false])
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                down ? Icons.south_west_rounded : Icons.north_east_rounded,
+                                color: down ? colors.primary : colors.tertiary,
+                                size: 16,
+                              ),
+                              const SizedBox(width: 4),
+                              Flexible(
+                                child: Text(
+                                  l.totalTraffic(
+                                    formatBytes(down ? s.downlinkTotal : s.uplinkTotal),
+                                  ),
+                                  style: theme.textTheme.labelMedium,
                                 ),
                               ),
-                            ),
+                            ],
                           ),
-                          // The two halves name themselves, so the chart still reads
-                          // when it is the first thing on screen rather than the last.
-                          // Directional, so they sit at the reading edge in Arabic
-                          // and Farsi. The series keeps its own left-to-right time
-                          // axis either way — that convention does not mirror.
-                          PositionedDirectional(
-                            start: 0,
-                            top: 0,
-                            child: _Direction(icon: Icons.south_east, label: l10n.download),
-                          ),
-                          PositionedDirectional(
-                            start: 0,
-                            bottom: 0,
-                            child: _Direction(icon: Icons.north_east, label: l10n.upload),
-                          ),
-                        ],
-                      ),
+                      ],
                     ),
                   ],
-                ),
+                ],
               ),
             ),
+          ),
+        ),
+      ),
     );
-  }
-
-  /// Full scale for both halves, so a rate above the line and the same rate below it
-  /// draw the same height.
-  double get _peak {
-    var peak = 0.0;
-    for (final value in _down) {
-      if (value > peak) peak = value;
-    }
-    for (final value in _up) {
-      if (value > peak) peak = value;
-    }
-    return peak;
   }
 }
 
-class _Direction extends StatelessWidget {
-  const _Direction({required this.icon, required this.label});
+class _ChartPainter extends CustomPainter {
+  const _ChartPainter(this.data, this.colors, this.down);
+  final List<_Reading> data;
+  final ColorScheme colors;
+  final bool? down;
 
-  final IconData icon;
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (data.length < 2 || size.isEmpty) return;
+    final full = down == null;
+    if (full) {
+      final grid = Paint()
+        ..color = colors.outlineVariant
+        ..strokeWidth = .7;
+      for (int j = 0; j <= 3; j++) {
+        final y = size.height * j / 3;
+        for (double x = 0; x < size.width; x += 6) {
+          canvas.drawLine(Offset(x, y), Offset(x + 3, y), grid);
+        }
+      }
+    }
+    final maxSpeed = data.fold<int>(
+      65536,
+      (p, r) => math.max(
+        p,
+        down == null
+            ? math.max(r.down, r.up)
+            : down!
+            ? r.down
+            : r.up,
+      ),
+    );
+    void plot(bool download) {
+      final ink = download ? colors.primary : colors.tertiary;
+      final points = <Offset>[];
+      void draw() {
+        if (points.isEmpty) return;
+        final path = Path()..addPolygon(points, false);
+        if (full) {
+          final area = Path.from(path)
+            ..lineTo(points.last.dx, size.height)
+            ..lineTo(points.first.dx, size.height)
+            ..close();
+          canvas.drawPath(area, Paint()..color = ink.withValues(alpha: .10));
+        }
+        canvas.drawPath(
+          path,
+          Paint()
+            ..color = ink
+            ..strokeWidth = full ? 2 : 1.5
+            ..strokeJoin = StrokeJoin.round
+            ..style = PaintingStyle.stroke,
+        );
+        points.clear();
+      }
+
+      for (int i = 0; i < data.length; i++) {
+        final r = data[i];
+        if (i > 0 && r.ms - data[i - 1].ms > 15000) draw();
+        final x = size.width * (1 - (data.last.ms - r.ms) / 60000);
+        final y = size.height * (1 - (download ? r.down : r.up) / maxSpeed);
+        points.add(Offset(x, y));
+      }
+      if (full) canvas.drawCircle(points.last, 3.2, Paint()..color = ink);
+      draw();
+    }
+
+    if (down != false) plot(true);
+    if (down != true) plot(false);
+  }
+
+  @override
+  bool shouldRepaint(_ChartPainter old) =>
+      old.data != data || old.down != down || old.colors != colors;
+}
+
+/// One side of the split. The dot is a shorthand, not the encoding — the label
+/// carries the meaning, so this still reads without colour.
+class _Share extends StatelessWidget {
+  const _Share({required this.color, required this.label, required this.value});
+
+  final Color color;
   final String label;
+  final String value;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Row(
-      children: [
-        Icon(icon, size: 12, color: theme.colorScheme.onSurfaceVariant),
-        const SizedBox(width: 4),
-        Text(
-          label,
-          style: theme.textTheme.labelSmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
-        ),
-      ],
+    final muted = theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 1),
+      child: Row(
+        children: [
+          Container(
+            width: 6,
+            height: 6,
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(label, style: muted, overflow: TextOverflow.ellipsis),
+          ),
+          const SizedBox(width: 4),
+          Text(value, style: theme.textTheme.bodySmall),
+        ],
+      ),
     );
   }
-}
-
-class _SpeedPainter extends CustomPainter {
-  const _SpeedPainter({
-    required this.down,
-    required this.up,
-    required this.scale,
-    required this.capacity,
-    required this.color,
-    required this.baseline,
-  });
-
-  final List<double> down;
-  final List<double> up;
-
-  /// The reading that reaches the top of a half. Never zero.
-  final double scale;
-
-  /// Samples the window holds when full. Drawing against this rather than against
-  /// the current length means a filling chart grows in from the right instead of
-  /// stretching every existing sample sideways on each tick.
-  final int capacity;
-
-  final Color color;
-  final Color baseline;
-
-  /// Kept clear at the top and bottom of the box for the two direction labels, so a
-  /// burst at the oldest end of the window can never be drawn through one of them.
-  static const _headroom = 15.0;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final middle = size.height / 2;
-    canvas.drawLine(
-      Offset(0, middle),
-      Offset(size.width, middle),
-      Paint()
-        ..color = baseline
-        ..strokeWidth = 1,
-    );
-    if (down.length < 2) return;
-
-    final step = size.width / (capacity - 1);
-    // Right-aligned: the newest sample sits at the right edge, where the eye looks
-    // for "now", and the window fills leftward.
-    final start = size.width - step * (down.length - 1);
-
-    final span = math.max(middle - _headroom, 1.0);
-    _series(canvas, down, start, step, middle, span, up: true, alpha: 1);
-    _series(canvas, up, start, step, middle, span, up: false, alpha: 0.55);
-  }
-
-  void _series(
-    Canvas canvas,
-    List<double> values,
-    double start,
-    double step,
-    double middle,
-    double span, {
-    required bool up,
-    required double alpha,
-  }) {
-    final direction = up ? -1.0 : 1.0;
-    final line = Path();
-    for (var i = 0; i < values.length; i++) {
-      final x = start + step * i;
-      final y = middle + direction * (values[i] / scale).clamp(0.0, 1.0) * span;
-      if (i == 0) {
-        line.moveTo(x, y);
-      } else {
-        line.lineTo(x, y);
-      }
-    }
-
-    final fill = Path.from(line)
-      ..lineTo(start + step * (values.length - 1), middle)
-      ..lineTo(start, middle)
-      ..close();
-
-    canvas.drawPath(
-      fill,
-      Paint()
-        ..style = PaintingStyle.fill
-        ..color = color.withValues(alpha: 0.16 * alpha),
-    );
-    canvas.drawPath(
-      line,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2
-        ..strokeJoin = StrokeJoin.round
-        ..strokeCap = StrokeCap.round
-        ..color = color.withValues(alpha: alpha),
-    );
-  }
-
-  @override
-  bool shouldRepaint(_SpeedPainter oldDelegate) =>
-      // The lists are mutated in place, so identity says nothing: the parent rebuilds
-      // this painter on every sample and the length or the tail has moved each time.
-      true;
 }

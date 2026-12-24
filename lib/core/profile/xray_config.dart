@@ -186,6 +186,7 @@ class XrayConfig {
     // never empty, so the branch that dereferenced `q['type']!` was the one taken
     // whenever the parameter was missing, and a link without it crashed the connect.
     final network = switch (q['type']) {
+      'mkcp' => 'kcp',
       final String type when type.isNotEmpty => type,
       _ => 'tcp',
     };
@@ -196,6 +197,9 @@ class XrayConfig {
       'security': security == 'reality' ? 'reality' : (security == 'tls' ? 'tls' : 'none'),
       // Routes this outbound's socket through the fragmenting dialer.
       if (tricks.isActive) 'sockopt': {'dialerProxy': fragmentTag},
+      // The link's own masks, one JSON object like XHTTP's `extra`. Without it, an
+      // mKCP link still written the old way gets the masks its two old fields meant.
+      'finalmask': ?(_extra(q['fm'] ?? '') ?? (network == 'kcp' ? legacyKcpMask(q) : null)),
     };
 
     // Xray refuses to start over a name it does not know, as sing-box does.
@@ -241,6 +245,9 @@ class XrayConfig {
           if ((q['path'] ?? '').isNotEmpty) 'path': q['path'],
           if ((q['host'] ?? '').isNotEmpty) 'host': q['host'],
         };
+      // What mKCP had besides tuning moved into finalmask, above.
+      case 'kcp':
+        stream['kcpSettings'] = <String, Object?>{};
       case 'xhttp' || 'splithttp':
         stream['xhttpSettings'] = {
           if ((q['path'] ?? '').isNotEmpty) 'path': q['path'],
@@ -251,6 +258,34 @@ class XrayConfig {
     }
     return stream;
   }
+
+  /// mKCP's old `headerType` and `seed` as the finalmask Xray now wants instead:
+  /// the disguise header outermost, then the seed's encryption, or the original
+  /// obfuscation when there is no seed. Null for a header Xray never had.
+  static Map<String, Object?>? legacyKcpMask(Map<String, String> q) {
+    final header = (q['headerType'] ?? '').toLowerCase();
+    if (!const {'', 'none', ...kcpHeaders}.contains(header)) return null;
+    final seed = q['seed'] ?? '';
+    return {
+      'udp': [
+        if (kcpHeaders.contains(header))
+          {
+            'type': 'mkcp-legacy',
+            'settings': {
+              'header': header,
+              if (header == 'dns' && (q['host'] ?? '').isNotEmpty) 'value': q['host'],
+            },
+          },
+        {
+          'type': 'mkcp-legacy',
+          'settings': {if (seed.isNotEmpty) 'value': seed},
+        },
+      ],
+    };
+  }
+
+  /// The packet disguises old mKCP links name.
+  static const kcpHeaders = {'dns', 'dtls', 'srtp', 'utp', 'wechat', 'wireguard'};
 
   /// XHTTP's remaining settings, which a link carries as one JSON object.
   ///
